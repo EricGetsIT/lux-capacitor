@@ -34,12 +34,35 @@ if [[ -z $desktops ]]; then
 fi
 command -v sudo >/dev/null || { echo 'Install sudo before running this installer.' >&2; exit 1; }
 echo "Lux Capacitor will be installed for $desktops."
-echo 'It will install required packages and set up sensor recovery after sleep or a service crash.'
+atomic_arg=()
+missing=()
+# Tests can point LUX_OSTREE_BOOTED at a temporary ostree boot marker.
+if [[ -e ${LUX_OSTREE_BOOTED:-/run/ostree-booted} ]]; then
+    atomic_arg=(--atomic)
+    command -v rpm >/dev/null || { echo 'The rpm command is missing. It is required to check installed packages on this atomic system.' >&2; exit 1; }
+    for package in "${packages[@]}"; do
+        rpm -q "$package" >/dev/null || missing+=("$package")
+    done
+    if (( ${#missing[@]} )); then
+        echo "Missing packages: ${missing[*]}"
+        echo 'rpm-ostree will layer these packages onto your system. You must reboot before setup can continue.'
+    else
+        echo 'All required packages are installed. The installer will set up sensor recovery after sleep or a service crash.'
+    fi
+else
+    echo 'It will install required packages and set up sensor recovery after sleep or a service crash.'
+fi
 echo 'Your password may be requested. Nothing appears while you type it.'
 read -r -p 'Continue? [y/N] ' answer
 [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || exit 0
-if [[ ${package_install[0]} == apt-get ]]; then sudo apt-get update; fi
-sudo "${package_install[@]}" "${packages[@]}"
-for setup in "${setups[@]}"; do bash "$base/$setup"; done
+if (( ${#missing[@]} )); then
+    sudo rpm-ostree install "${missing[@]}"
+    echo 'Reboot your system, then run the installer again to finish setup.'
+    exit 0
+elif (( ${#atomic_arg[@]} == 0 )); then
+    if [[ ${package_install[0]} == apt-get ]]; then sudo apt-get update; fi
+    sudo "${package_install[@]}" "${packages[@]}"
+fi
+for setup in "${setups[@]}"; do bash "$base/$setup" "${atomic_arg[@]}"; done
 echo "Finished installing Lux Capacitor for $desktops. Log out and back in. Then test in bright and dim light, and after sleep."
 echo 'Both Auto controls start on for a new installation. Existing brightness preferences are preserved.'

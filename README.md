@@ -114,6 +114,8 @@ bash Install-Lux-Capacitor.run
 
 The installer detects GNOME Shell 50 or 51 and KDE Plasma 6.2 or newer, and sets up Lux Capacitor for each one it finds. It installs dependencies with apt on Ubuntu and Debian, dnf on Fedora, pacman on Arch, or zypper on openSUSE (derivatives such as Linux Mint or EndeavourOS are recognized), and requests sudo to install the system resume hook and sensor-service restart policy. Log out and back in afterward. Both Auto controls start enabled on a fresh installation. The installer preserves existing brightness settings, and on GNOME sets the volume step to 5.
 
+The installer has beta support for atomic Fedora derivatives such as Bazzite, Silverblue and Kinoite, where it layers missing packages with `rpm-ostree` and asks you to reboot and run it again.
+
 From a source checkout, run `bash install.sh` instead.
 
 The installer preserves GNOME’s master extensions switch. If you turned it off, turn it on in the Extensions app when you’re ready to use Lux Capacitor and your other enabled extensions.
@@ -138,11 +140,15 @@ After logging back in, run these as your desktop user:
 gnome-extensions info lux-capacitor@extensions   # GNOME
 systemctl --user status lux-capacitor          # Plasma
 systemctl show iio-sensor-proxy.service -p ActiveState -p Restart -p RestartUSec -p DropInPaths
-test -x /usr/lib/systemd/system-sleep/90-restart-iio-sensor-proxy && echo 'Resume hook installed'
+if [ -e /run/ostree-booted ]; then
+    systemctl is-enabled lux-capacitor-resume.service
+else
+    test -x /usr/lib/systemd/system-sleep/90-restart-iio-sensor-proxy && echo 'Resume hook installed'
+fi
 gdbus call --system --dest net.hadess.SensorProxy --object-path /net/hadess/SensorProxy --method org.freedesktop.DBus.Properties.Get net.hadess.SensorProxy HasAmbientLight
 ```
 
-On a supported laptop with the full install, look for an active extension and sensor service, `Restart=on-failure`, a five-second delay, the project’s drop-in, and a `true` sensor result. To check wake recovery, suspend normally, wake the laptop, cover and uncover the sensor with Auto on, and inspect `journalctl -b -u systemd-suspend.service -u iio-sensor-proxy.service`. On the tested Framework 13, the sleep hook logs `Reinitialized ambient-light sensor` followed by the device name.
+On a supported laptop with the full install, look for an active extension and sensor service, `Restart=on-failure`, a five-second delay, the project’s drop-in, and a `true` sensor result. To check wake recovery, suspend normally, wake the laptop, cover and uncover the sensor with Auto on, and inspect `journalctl -b -u systemd-suspend.service -u lux-capacitor-resume.service -u iio-sensor-proxy.service`. On the tested Framework 13, the sleep hook logs `Reinitialized ambient-light sensor` followed by the device name.
 
 ## Disable and remove
 
@@ -160,7 +166,17 @@ rm -rf ~/.local/share/lux-capacitor ~/.config/systemd/user/lux-capacitor.service
 systemctl --user daemon-reload
 ```
 
-Disabling the extension or the service leaves the system recovery files installed. To remove the files installed by Lux Capacitor:
+Disabling the extension or the service leaves the system recovery files installed. On atomic systems, disable the resume unit before removing its files.
+
+```sh
+sudo systemctl disable lux-capacitor-resume.service
+sudo rm /etc/systemd/system/lux-capacitor-resume.service
+sudo rm -rf /etc/lux-capacitor
+sudo rm -f /etc/systemd/system/iio-sensor-proxy.service.d/50-lux-capacitor-restart.conf
+sudo systemctl daemon-reload
+```
+
+On other systems, remove the sleep hook and drop-in.
 
 ```sh
 sudo rm /usr/lib/systemd/system-sleep/90-restart-iio-sensor-proxy

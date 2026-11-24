@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover the ambient light sensor after resume
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/etc/lux-capacitor/90-restart-iio-sensor-proxy post resume
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

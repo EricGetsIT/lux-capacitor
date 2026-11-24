@@ -48,7 +48,7 @@ gjs -c '
 ' "$base/kde/lux-capacitor-settings.desktop" "$stage/settings.desktop" "$target/kdeSettings.js"
 
 # A cancelled sudo prompt must leave the previous installation running.
-sudo bash "$base/install-resume-hook.sh"
+sudo bash "$base/install-resume-hook.sh" "$@"
 save=
 if [[ -e $target || -e $unit || -e $desktop ]]; then
     mkdir -p "$save_root"

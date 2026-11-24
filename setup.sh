@@ -26,7 +26,7 @@ for name in ['org.gnome.shell', 'org.gnome.settings-daemon.plugins.media-keys']:
 PY
 # Install the privileged component first; do not leave a partial extension install
 # when the administrator authentication is cancelled.
-sudo bash "$base/install-resume-hook.sh"
+sudo bash "$base/install-resume-hook.sh" "$@"
 target="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$uuid"
 state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 save_root="$state_home/lux-capacitor"

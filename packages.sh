@@ -8,7 +8,7 @@ case ${ID:-} in
         read -ra parents <<< "${ID_LIKE:-}"
         for parent in "${parents[@]}"; do
             case $parent in
-                ubuntu|debian|arch|suse|opensuse*) distro=$parent; break ;;
+                ubuntu|debian|fedora|arch|suse|opensuse*) distro=$parent; break ;;
             esac
         done ;;
 esac
