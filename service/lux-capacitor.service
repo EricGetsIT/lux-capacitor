@@ -1,0 +1,13 @@
+[Unit]
+Description=Lux Capacitor automatic screen and keyboard brightness
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecCondition=/bin/sh -c 'v=$(gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell --method org.freedesktop.DBus.Properties.Get org.gnome.Shell ShellVersion 2>/dev/null) || exit 0; printf "%s" "$v" | grep -Eq "[^0-9.]5[01]([.]|[^0-9])" && exit 1; exit 0'
+ExecStart=/usr/bin/env gjs -m "@DAEMON_SCRIPT@"
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=graphical-session.target

@@ -14,6 +14,13 @@ import {
     upsertPreference,
 } from './brightnessModel.js';
 import {removeSource} from './keyboardController.js';
+import {
+    detectLocation,
+    probeCameraLux,
+    resolveLightSource,
+    sunElevation,
+    sunElevationToLux,
+} from './lightSource.js';
 export {BRIGHTNESS_EPSILON};
 
 const SENSOR_XML = `
@@ -39,6 +46,8 @@ const UPOWER_XML = `
 const UPowerProxy = Gio.DBusProxy.makeProxyWrapper(UPOWER_XML);
 const SCREEN_OPTION_KEYS = ['transition-speed', 'light-sensitivity',
     'screen-min-brightness', 'screen-max-brightness', 'dim-on-battery'];
+const LIGHT_SOURCE_KEYS = ['light-source', 'camera-interval-minutes',
+    'use-manual-location', 'manual-latitude', 'manual-longitude'];
 
 const TICK_MS = 33;
 const LUX_CHECK_MS = 250;
@@ -57,11 +66,12 @@ function needsWrite(shown, level, step) {
 // backend.value is 0..1, or null while unavailable. The desktop calls
 // onUserChange() for manual changes only.
 export class ScreenController {
-    constructor({settings, backend, keyboard = null, onStateChanged = () => {}}) {
+    constructor({settings, backend, keyboard = null, onStateChanged = () => {}, isLocked = () => false}) {
         this._settings = settings;
         this._backend = backend;
         this._keyboard = keyboard;
         this._onStateChanged = onStateChanged;
+        this._isLocked = isLocked;
         this._destroyed = true;
         this._sensorGeneration = 0;
     }
@@ -93,7 +103,10 @@ export class ScreenController {
         this._sensorRetryId = 0;
         this._claimRetryId = 0;
         this._sensorSettleId = 0;
+        this._fallbackTimerId = 0;
+        this._cameraProbeCancel = null;
         this._sensor = null;
+        this._sensorChecked = false;
         this._cancellable = new Gio.Cancellable();
         this._sensorClaimed = false;
         this._claimPending = false;
@@ -110,9 +123,12 @@ export class ScreenController {
             this._settings.connect('changed::anchors', () => this._onAnchorsChanged()),
             ...SCREEN_OPTION_KEYS.map(key =>
                 this._settings.connect(`changed::${key}`, () => this._onScreenOptionsChanged())),
+            ...LIGHT_SOURCE_KEYS.map(key =>
+                this._settings.connect(`changed::${key}`, () => this._updateLightSource())),
         ];
         this._connectSensor();
         this._connectUPower();
+        this._updateLightSource();
     }
 
     stop() {
@@ -126,6 +142,7 @@ export class ScreenController {
         }
         this._sensorRetryId = removeSource(this._sensorRetryId);
         this._claimRetryId = removeSource(this._claimRetryId);
+        this._stopFallbackSource();
         this._releaseSensor();
         this._cancellable?.cancel();
 
@@ -190,12 +207,14 @@ export class ScreenController {
         this._stopTimer();
 
         if (enabled) {
+            this._updateLightSource();
             if (this._sensorClaimed)
                 this._readLux();
             else
                 this._claimSensor();
         } else {
             this._updateSensorClaim();
+            this._updateLightSource();
         }
         this._onStateChanged();
     }
@@ -211,13 +230,105 @@ export class ScreenController {
             this._readLux();
     }
 
+    _configuredLightSource() {
+        try {
+            return this._settings.get_string('light-source') || 'auto';
+        } catch {
+            return 'auto';
+        }
+    }
+
+    _activeLightSource() {
+        const hasSensor = this._sensorClaimed ||
+            (!!this._sensor?.HasAmbientLight && !!this._sensor?.get_name_owner());
+        return resolveLightSource(this._configuredLightSource(), hasSensor);
+    }
+
     _sensorDesired() {
+        const source = this._configuredLightSource();
+        if (source === 'sun' || source === 'camera')
+            return false;
         return !this._lidClosed && (this._autoEnabled || !!this._keyboard?.autoEnabled);
+    }
+
+    _updateLightSource() {
+        if (this._destroyed)
+            return;
+        this._updateSensorClaim();
+        const configured = this._configuredLightSource();
+        if (configured === 'auto') {
+            if (!this._sensorChecked)
+                return;
+            // While iio-sensor-proxy is restarting (e.g. after suspend), wait for it instead of flashing sun mode.
+            if (this._sensor && !this._sensor.get_name_owner()) {
+                this._stopFallbackSource();
+                return;
+            }
+        }
+        const active = this._activeLightSource();
+        const wantAny = !this._lidClosed && (this._autoEnabled || !!this._keyboard?.autoEnabled);
+        this._stopFallbackSource();
+        if (!wantAny || active === 'sensor')
+            return;
+        if (active === 'sun') {
+            this._sampleSun();
+            this._fallbackTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => {
+                this._sampleSun();
+                return GLib.SOURCE_CONTINUE;
+            });
+        } else if (active === 'camera') {
+            let minutes = 5;
+            try {
+                minutes = Math.max(1, Math.min(30, this._settings.get_int('camera-interval-minutes')));
+            } catch {
+                // Default 5 minutes in minimal test settings mocks.
+            }
+            this._sampleCamera();
+            this._fallbackTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, minutes * 60, () => {
+                this._sampleCamera();
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
+    }
+
+    _stopFallbackSource() {
+        this._fallbackTimerId = removeSource(this._fallbackTimerId);
+        this._cameraProbeCancel?.cancel();
+        this._cameraProbeCancel = null;
+    }
+
+    _sampleSun() {
+        if (this._destroyed || this._lidClosed)
+            return;
+        const loc = detectLocation({settings: this._settings});
+        const lux = sunElevationToLux(sunElevation(new Date(), loc.latitude, loc.longitude));
+        this._applyReading(lux, 'lux', GLib.get_monotonic_time());
+    }
+
+    _sampleCamera() {
+        if (this._destroyed || this._lidClosed)
+            return;
+        // Never activate the webcam while the screen is locked; fall back to sun position.
+        if (this._isLocked()) {
+            this._sampleSun();
+            return;
+        }
+        this._cameraProbeCancel?.cancel();
+        this._cameraProbeCancel = probeCameraLux(lux => {
+            this._cameraProbeCancel = null;
+            if (this._destroyed || this._lidClosed)
+                return;
+            if (lux !== null)
+                this._applyReading(lux, 'lux', GLib.get_monotonic_time());
+            else
+                this._sampleSun();
+        });
     }
 
     _updateSensorClaim() {
         if (this._sensorDesired()) {
-            this._claimSensor();
+            if (!this._sensorClaimed)
+                this._claimSensor();
         } else {
             this._releaseSensor();
             this._claimRetryId = removeSource(this._claimRetryId);
@@ -336,7 +447,7 @@ export class ScreenController {
             this._lux = null;
         }
         this._targetLux = null;
-        this._updateSensorClaim();
+        this._updateLightSource();
         this._onStateChanged();
     }
 
@@ -355,6 +466,8 @@ export class ScreenController {
                     return;
                 if (error) {
                     console.error(`Lux Capacitor: light sensor unavailable: ${error}`);
+                    this._sensorChecked = true;
+                    this._updateLightSource();
                     this._onStateChanged();
                     this._sensorRetryId = GLib.timeout_add_seconds(
                         GLib.PRIORITY_DEFAULT, 15, () => {
@@ -366,11 +479,13 @@ export class ScreenController {
                 }
 
                 this._sensor = proxy;
+                this._sensorChecked = true;
                 this._sensorPropertiesId = proxy.connect('g-properties-changed',
                     () => this._onSensorPropertiesChanged());
                 this._sensorOwnerId = proxy.connect('notify::g-name-owner',
                     () => this._onSensorOwnerChanged());
                 this._onStateChanged();
+                this._updateLightSource();
                 if (this._sensorDesired())
                     this._claimSensor();
             }, cancellable);
@@ -381,12 +496,14 @@ export class ScreenController {
         this._sensorGeneration++;
         this._claimPending = false;
         this._sensorClaimed = false;
+        this._updateLightSource();
         if (this._sensor?.get_name_owner() && this._sensorDesired())
             this._claimSensor();
         this._onStateChanged();
     }
 
     _onSensorPropertiesChanged() {
+        this._updateLightSource();
         if (this._sensorDesired() && !this._sensorClaimed && !this._claimPending)
             this._claimSensor();
         if (this._sensorClaimed)
@@ -475,7 +592,10 @@ export class ScreenController {
             return;
         }
         this._sensorSettleId = removeSource(this._sensorSettleId);
+        this._applyReading(lux, unit, now);
+    }
 
+    _applyReading(lux, unit, now) {
         const anchorsChangedUnit = this._anchorUnit && this._anchorUnit !== unit;
         if (anchorsChangedUnit)
             this._clearAnchors();

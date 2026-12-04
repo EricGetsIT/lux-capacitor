@@ -12,7 +12,7 @@ recover() {
     if [ -n "$device" ] && [ ! -e "$driver/$device" ]; then
         printf '%s' "$device" > "$driver/bind" || result=1
     fi
-    # User sessions are still frozen inside system-sleep hooks.
+    # Queue the restart so the system-sleep hook can finish while user sessions are frozen.
     /usr/bin/systemctl --no-block restart iio-sensor-proxy.service || result=1
     exit "$result"
 }

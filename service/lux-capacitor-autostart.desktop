@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Lux Capacitor Service
+Exec=/bin/sh -c 'systemctl --user start lux-capacitor.service'
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

@@ -41,10 +41,17 @@ printf 'plasmashell %s\\n' "$TEST_PLASMA_VERSION"
 ''',
         'gnome-extensions': '#!/bin/sh\nprintf "extensions %s\\n" "$*" >> "$TEST_COMMAND_LOG"\n',
         'systemctl': '#!/bin/sh\nprintf "systemctl %s\\n" "$*" >> "$TEST_COMMAND_LOG"\n[ "$1" = --user ]\n',
+        'rpm': '''#!/bin/sh
+printf 'rpm %s\n' "$*" >> "$TEST_COMMAND_LOG"
+[ "$1" = -q ] && [ "$#" = 2 ] || exit 2
+case " $TEST_MISSING_RPMS " in *" $2 "*) exit 1 ;; esac
+''',
+        'rpm-ostree': '#!/bin/sh\n[ "$1" = install ] && [ "$#" -gt 1 ]\n',
         'sudo': '''#!/bin/sh
 printf 'sudo %s\n' "$*" >> "$TEST_COMMAND_LOG"
 case "$1" in
     apt-get|dnf|pacman|zypper) exit 0 ;;
+    rpm-ostree) exec "$@" ;;
     bash) case "$2" in */install-resume-hook.sh) exit 0 ;; esac ;;
 esac
 echo 'Unexpected privileged command' >&2
@@ -63,20 +70,27 @@ exit 1
                    HOME=str(directory / 'home'), XDG_DATA_HOME=str(directory / 'data'),
                    XDG_STATE_HOME=str(directory / 'state'), XDG_CONFIG_HOME=str(directory / 'config'),
                    XDG_CACHE_HOME=str(directory / 'cache'), XDG_RUNTIME_DIR=str(runtime), XDG_CURRENT_DESKTOP='',
-                   GSETTINGS_BACKEND='keyfile', TEST_COMMAND_LOG=str(log))
+                   GSETTINGS_BACKEND='keyfile', TEST_COMMAND_LOG=str(log),
+                   LUX_OSTREE_BOOTED=str(runtime / 'ostree-booted'))
         for name in ('DBUS_SESSION_BUS_ADDRESS', 'DCONF_PROFILE', 'GSETTINGS_SCHEMA_DIR',
-                     'QT_QPA_PLATFORM', 'LUX_OS_RELEASE'):
+                     'QT_QPA_PLATFORM', 'LUX_OS_RELEASE', 'DESKTOP_SESSION'):
             env.pop(name, None)
         return env
 
     env = session_env(root)
 
-    def install(version='50.0', plasma='', *, directory=root, release=None):
-        install_env = dict(session_env(directory), TEST_SHELL_VERSION=version, TEST_PLASMA_VERSION=plasma)
+    def install(version='50.0', plasma='', *, directory=root, release=None, missing=(), answer='y',
+                private_session=True, desktop=''):
+        install_env = dict(session_env(directory), TEST_SHELL_VERSION=version, TEST_PLASMA_VERSION=plasma,
+                           TEST_MISSING_RPMS=' '.join(missing), XDG_CURRENT_DESKTOP=desktop,
+                           LUX_SESSIONS_DIR=str(directory / 'no-xsessions'),
+                           LUX_WAYLAND_SESSIONS_DIR=str(directory / 'no-wayland-sessions'))
         if release is not None:
             install_env['LUX_OS_RELEASE'] = str(release)
-        return subprocess.run(['dbus-run-session', '--', 'bash', str(source / 'install.sh')],
-                              input='y\n', text=True, capture_output=True,
+        command = ['bash', str(source / 'install.sh')]
+        if private_session:
+            command = ['dbus-run-session', '--', *command]
+        return subprocess.run(command, input=answer + '\n', text=True, capture_output=True,
                               env=install_env, timeout=90)
 
     def settings(code):
@@ -92,31 +106,136 @@ earlier = Gio.Settings.new_full(schema_source.lookup('org.gnome.shell.extensions
                            env=env, text=True, capture_output=True, check=True, timeout=20)
         return p.stdout.strip()
 
-    for unsupported in ('49.0', '52.0'):
-        rejected = install(unsupported)
-        assert f'Found: GNOME Shell {unsupported}' in rejected.stdout, rejected.stdout + rejected.stderr
-        assert rejected.returncode != 0 and not log.exists(), f'GNOME {unsupported} modified the system'
-        assert not (root / 'data').exists(), f'Rejected GNOME {unsupported} install created an extension'
-    print('PASS: GNOME 49 and 52 are rejected before installation')
-    for version, plasma, found in [('', '6.1', 'plasmashell 6.1'), ('', '', 'no Plasma')]:
-        rejected = install(version, plasma)
-        assert rejected.returncode != 0 and found in rejected.stdout, rejected.stdout + rejected.stderr
-        assert 'no GNOME Shell' in rejected.stdout and not log.exists()
-        assert not any((root / name).exists() for name in ('data', 'state', 'config', 'home'))
+    # Read each reference family's lists independently of the os-release supplied to the installer.
+    def package_groups(distro_id):
+        script = 'source "$1"; printf "%s\\n" "${common[*]}" "${gnome[*]}" "${service[*]}"'
+        return subprocess.check_output(['bash', '-ec', script, 'bash', str(source / 'packages.sh')],
+                                       env=dict(env, ID=distro_id, ID_LIKE=''), text=True).splitlines()
+
     release = root / 'os-release'
+    release.write_text('ID=bazzite\nID_LIKE="fedora"\n')
+    common, gnome_packages, service_packages = package_groups('fedora')
+    required = (common + ' ' + service_packages).split()
+    result = install('', '6.6', directory=root / 'bazzite', release=release, private_session=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"sudo dnf install -y {' '.join(required)}" in log.read_text().splitlines()
+    print('PASS: non-atomic Bazzite selects the Fedora service package list and dnf')
+
+    atomic = root / 'atomic'
+    marker = pathlib.Path(session_env(atomic)['LUX_OSTREE_BOOTED'])
+    marker.touch()
+    atomic_install = dict(directory=atomic, release=release, private_session=False)
+    both_desktops = (common + ' ' + gnome_packages + ' ' + service_packages).split()
+    missing = ('gjs', 'gnome-settings-daemon', 'libadwaita')
+    for answer in ('n', 'y'):
+        log.write_text('')
+        result = install('51.0', '6.6', **atomic_install, missing=missing, answer=answer)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert f"Missing packages: {' '.join(missing)}" in result.stdout
+        expected = [f'rpm -q {package}' for package in both_desktops]
+        if answer == 'y':
+            expected.append(f"sudo rpm-ostree install {' '.join(missing)}")
+            assert 'reboot' in result.stdout.lower() and 'run the installer again' in result.stdout.lower()
+        assert log.read_text().splitlines() == expected, log.read_text()
+        assert not any((atomic / name).exists() for name in ('data', 'state', 'config', 'home'))
+    print('PASS: atomic Bazzite layers only missing RPMs after confirmation and exits before setup')
+
+    log.write_text('')
+    result = install('', '6.6', **atomic_install)
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = log.read_text().splitlines()
+    assert [line for line in lines if line.startswith('rpm ')] == [f'rpm -q {package}' for package in required]
+    assert [line for line in lines if line.startswith('sudo ')] == [f'sudo bash {source}/install-resume-hook.sh --atomic']
+    assert (atomic / 'data/lux-capacitor/schemas/gschemas.compiled').is_file()
+    assert (atomic / 'config/systemd/user/lux-capacitor.service').is_file()
+    assert (atomic / 'config/autostart/lux-capacitor-autostart.desktop').is_file()
+    assert 'systemctl --user enable lux-capacitor.service' in lines
+    print('PASS: atomic Bazzite with all RPMs installed runs service setup and passes --atomic through sudo')
+
+    # Run the bundled privileged installer with its system paths redirected into the fixture.
+    system_root = root / 'recovery'
+    etc = system_root / 'etc'
+    hook = etc / 'lux-capacitor/90-restart-iio-sensor-proxy'
+    unit = etc / 'systemd/system/lux-capacitor-resume.service'
+    dropin = unit.parent / 'iio-sensor-proxy.service.d/50-lux-capacitor-restart.conf'
+    hook.parent.mkdir(parents=True)
+    hook.write_text('previous hook\n')
+    hook.chmod(0o755)
+    hook_installer = source / 'test-install-resume-hook.sh'
+    script = (source / 'install-resume-hook.sh').read_text()
+    hook_installer.write_text(script.replace('(( EUID != 0 ))', 'false')
+                              .replace('/etc/', '"$TEST_ROOT"/etc/').replace('/usr/lib/', '"$TEST_ROOT"/usr/lib/'))
+    for name in ('systemctl', 'restorecon'):
+        stub = system_root / name
+        stub.write_text(f'#!/bin/sh\necho "{name} $*" >> "$TEST_COMMAND_LOG"\n')
+        stub.chmod(0o755)
+    log.write_text('')
+    subprocess.run(['bash', hook_installer, '--atomic'], check=True,
+                   env=dict(env, PATH=f"{system_root}:{env['PATH']}", TEST_ROOT=str(system_root)))
+    assert not (system_root / 'usr').exists()
+    for path in (hook, unit, dropin):
+        assert path.read_bytes() == (source / path.name).read_bytes()
+    assert os.access(hook, os.X_OK)
+    backup, = hook.parent.glob(hook.name + '.backup-*')
+    assert backup.read_text() == 'previous hook\n' and not os.access(backup, os.X_OK)
+    assert log.read_text().splitlines() == [
+        'systemctl cat iio-sensor-proxy.service', f'restorecon {hook} {dropin} {unit}',
+        'systemctl daemon-reload', 'systemctl enable lux-capacitor-resume.service',
+        'systemctl restart iio-sensor-proxy.service', 'systemctl is-active iio-sensor-proxy.service',
+    ]
+    resume = configparser.ConfigParser()
+    resume.read(unit)
+    targets = {'suspend.target', 'hibernate.target', 'hybrid-sleep.target', 'suspend-then-hibernate.target'}
+    assert set(resume['Unit']['After'].split()) == set(resume['Install']['WantedBy'].split()) == targets
+    assert resume['Service']['Type'] == 'oneshot'
+    assert resume['Service']['ExecStart'] == '/etc/lux-capacitor/90-restart-iio-sensor-proxy post resume'
+    print('PASS: atomic recovery installs under /etc, backs up the hook and enables all four resume targets')
+
+    # Verify sensorless laptops (where iio-sensor-proxy is inactive) still finish hook installation.
+    inactive_ctl = system_root / 'systemctl'
+    inactive_ctl.write_text('#!/bin/sh\necho "systemctl $*" >> "$TEST_COMMAND_LOG"\n[ "$1" != is-active ] || exit 3\n')
+    inactive_ctl.chmod(0o755)
+    res_inactive = subprocess.run(['bash', hook_installer, '--atomic'], check=True, capture_output=True, text=True,
+                                  env=dict(env, PATH=f"{system_root}:{env['PATH']}", TEST_ROOT=str(system_root)))
+    assert 'No active IIO sensor service' in res_inactive.stdout, res_inactive.stdout
+    print('PASS: resume hook installation succeeds even when iio-sensor-proxy is inactive (no hardware sensor)')
+
+    log.unlink()
+    for desktop_name in ('X-Cinnamon', 'XFCE', 'Budgie:GNOME'):
+        d = root / f'other-{desktop_name.replace(":", "-")}'
+        other_res = install('', '', directory=d, desktop=desktop_name, private_session=False)
+        assert other_res.returncode == 0, other_res.stdout + other_res.stderr
+        assert (d / 'data/lux-capacitor/daemon.js').is_file()
+        assert (d / 'config/autostart/lux-capacitor-autostart.desktop').is_file()
+        assert 'NotShowIn=GNOME;' not in (d / 'data/applications/lux-capacitor-settings.desktop').read_text()
+    print('PASS: Cinnamon, Xfce, and Budgie install the background service and autostart entry')
+
+    for older_gnome in ('46.0', '49.0'):
+        d = root / f'gnome-{older_gnome}'
+        res = install(older_gnome, '', directory=d, private_session=False)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert (d / 'data/lux-capacitor/daemon.js').is_file()
+        assert 'NotShowIn=GNOME;' not in (d / 'data/applications/lux-capacitor-settings.desktop').read_text()
+    print('PASS: GNOME 46 and 49 install the service with a visible settings launcher')
+
+    log.unlink()
+    rejected = install('', '')
+    assert rejected.returncode != 0 and 'No graphical desktop' in rejected.stdout, rejected.stdout + rejected.stderr
+    assert not log.exists()
+    assert not any((root / name).exists() for name in ('data', 'state', 'config', 'home'))
     release.write_text('ID=unsupported\nID_LIKE="notdebian archlinux"\n')
     rejected = install(release=release)
     assert rejected.returncode != 0 and 'unsupported' in rejected.stdout, rejected.stdout + rejected.stderr
     assert not log.exists() and not any((root / name).exists() for name in ('data', 'state', 'config', 'home'))
-    print('PASS: Plasma 6.1, missing desktops and an unsupported distro are rejected before installation')
+    print('PASS: missing desktop and unsupported distro are rejected before installation')
     fresh = install()
     assert fresh.returncode == 0, fresh.stdout + fresh.stderr
     target = root / 'data/gnome-shell/extensions' / UUID
     assert (target / 'schemas/gschemas.compiled').exists()
     for name in ('extension.js', 'keyboardController.js', 'brightnessModel.js', 'prefs.js', 'metadata.json'):
         assert (target / name).read_bytes() == (source / UUID / name).read_bytes()
-    state = json.loads(settings("print(json.dumps([brightness.get_boolean('enabled'), brightness.get_boolean('keyboard-auto-enabled'), media.get_int('volume-step'), shell.get_strv('enabled-extensions')]))"))
-    assert state[:3] == [True, True, 5] and UUID in state[3], state
+    state = json.loads(settings("print(json.dumps([brightness.get_boolean('enabled'), brightness.get_boolean('keyboard-auto-enabled'), shell.get_strv('enabled-extensions')]))"))
+    assert state[:2] == [True, True] and UUID in state[2], state
     distro = platform.freedesktop_os_release()
     distro_ids = [distro['ID'], *distro.get('ID_LIKE', '').split()]
     managers = {'ubuntu': 'apt-get install', 'debian': 'apt-get install', 'fedora': 'dnf install',
@@ -191,12 +310,6 @@ earlier = Gio.Settings.new_full(schema_source.lookup('org.gnome.shell.extensions
     assert 'turn on' in paused.stdout.lower() and 'extensions app' in paused.stdout.lower(), 'Missing activation instructions'
     print('PASS: installation preserves the disabled master switch and explains how to activate later')
 
-    # Read each reference family's lists independently of the os-release supplied to the installer.
-    def package_groups(distro_id):
-        script = 'source "$1"; printf "%s\\n" "${common[*]}" "${gnome[*]}" "${kde[*]}"'
-        return subprocess.check_output(['bash', '-ec', script, 'bash', str(source / 'packages.sh')],
-                                       env=dict(env, ID=distro_id, ID_LIKE=''), text=True).splitlines()
-
     packages = {
         'apt': ('apt-get install -y', package_groups('debian')),
         'dnf': ('dnf install -y', package_groups('fedora')),
@@ -235,19 +348,21 @@ earlier = Gio.Settings.new_full(schema_source.lookup('org.gnome.shell.extensions
         assert [s for s in lines if s.startswith('sudo ') and not s.startswith('sudo bash ')] == expected, lines
 
         extension = directory / 'data/gnome-shell/extensions' / UUID
-        share = directory / 'home/.local/share'
+        share = directory / 'data'
         assert (extension / 'schemas/gschemas.compiled').exists() == gnome
         if not gnome:
             assert not any(s.startswith('extensions ') for s in lines), lines
         assert (share / 'lux-capacitor/schemas/gschemas.compiled').exists() == kde
-        assert (share / 'lux-capacitor/kdeDaemon.js').exists() == kde
-        assert (directory / 'home/.config/systemd/user/lux-capacitor.service').exists() == kde
+        assert (share / 'lux-capacitor/daemon.js').exists() == kde
+        assert (directory / 'config/systemd/user/lux-capacitor.service').exists() == kde
+        assert (directory / 'config/autostart/lux-capacitor-autostart.desktop').exists() == kde
         launcher = share / 'applications/lux-capacitor-settings.desktop'
         assert launcher.exists() == kde
         if kde:
-            assert str(share / 'lux-capacitor/kdeSettings.js') in launcher.read_text()
+            assert str(share / 'lux-capacitor/settingsApp.js') in launcher.read_text()
+            assert ('NotShowIn=GNOME;' in launcher.read_text()) == gnome
             assert 'systemctl --user enable lux-capacitor.service' in lines, lines
         if gnome and kde:
-            assert result.stdout.index('Installed extension') < result.stdout.index('Installed the KDE')
+            assert result.stdout.index('Installed extension') < result.stdout.index('Installed the Lux Capacitor background service')
         print(f'PASS: {distro_id} requests the expected {manager} packages and installs the selected desktops')
     print('NOTE: package installation, the privileged sleep hook and live desktop activation were mocked.')

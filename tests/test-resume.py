@@ -21,9 +21,9 @@ with tempfile.TemporaryDirectory() as directory:
     hook.write_text(source.replace('/sys/bus/i2c/drivers/i2c_hid_acpi', str(driver))
                     .replace('/usr/bin/systemctl', str(systemctl)))
 
-    def run(phase, fail=''):
+    def run(phase, fail='', action='suspend'):
         calls.write_text('')
-        result = subprocess.run(['sh', hook, phase, 'suspend'], capture_output=True, text=True,
+        result = subprocess.run(['sh', hook, phase, action], capture_output=True, text=True,
                                 env=dict(os.environ, CALLS=str(calls), FAIL_COMMAND=fail))
         return result.returncode, calls.read_text().splitlines()
 
@@ -35,6 +35,9 @@ with tempfile.TemporaryDirectory() as directory:
     (driver / device).touch()
     assert run('post') == (0, expected)
     assert (driver / 'unbind').read_text() == (driver / 'bind').read_text() == device
+    (driver / 'bind').write_text('')
+    assert run('post', action='resume') == (0, expected)
+    assert (driver / 'bind').read_text() == device
     (driver / 'unbind').write_text('')
     status, commands = run('post', fail='stop')
     assert status != 0 and commands == expected and not (driver / 'unbind').read_text(), \

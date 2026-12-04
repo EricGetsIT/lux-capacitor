@@ -69,6 +69,7 @@ export default class LuxCapacitorExtension extends Extension {
             backend: this._createScreenBackend(),
             keyboard: this._keyboard,
             onStateChanged: () => this._syncToggle(),
+            isLocked: () => Main.sessionMode.isLocked,
         });
         this._userUpdateId = this._manager.connect('user-update', () => {
             if (!this._applying)
@@ -266,6 +267,8 @@ export default class LuxCapacitorExtension extends Extension {
     _onKeyboardChanged() {
         if (this._destroyed)
             return;
+        if (this._keyboard?.available && !this._keyboardAutoMenuItem)
+            this._scheduleQuickSettingsMenus();
         this._syncKeyboardToggle();
         this._screen.onKeyboardChanged();
     }
@@ -314,6 +317,20 @@ export default class LuxCapacitorExtension extends Extension {
             level / 100, 1);
     }
 
+    _keyStepFor(scale) {
+        const monitors = scale.monitor?.get_monitors?.() ?? [];
+        let step = KEY_STEP;
+        for (const monitor of monitors) {
+            const backlight = monitor.get_backlight?.();
+            if (!backlight || !monitor.is_active?.())
+                continue;
+            const span = backlight.brightnessMax - backlight.brightnessMin;
+            if (span > 0)
+                step = Math.max(step, 1 / span);
+        }
+        return step;
+    }
+
     _enforceKeyStep() {
         const scales = [this._manager.globalScale, ...this._manager.scales];
         // GNOME replaces its monitor scales when monitors change.
@@ -330,10 +347,10 @@ export default class LuxCapacitorExtension extends Extension {
             // keeps the user-update signal and lux preference learning intact.
             this._originalKeySteps.set(scale, [
                 patchMethod(scale, 'stepUp', () => () => {
-                    scale.value = Math.min(1, scale.value + KEY_STEP);
+                    scale.value = Math.min(1, scale.value + this._keyStepFor(scale));
                 }),
                 patchMethod(scale, 'stepDown', () => () => {
-                    scale.value = Math.max(0, scale.value - KEY_STEP);
+                    scale.value = Math.max(0, scale.value - this._keyStepFor(scale));
                 }),
             ]);
         }
@@ -435,7 +452,8 @@ export default class LuxCapacitorExtension extends Extension {
             ?.quickSettingsItems?.[0];
         if (this._screenQuickItem && this._screenQuickItem !== currentScreen)
             this._removeScreenAutoSwitch();
-        if (this._screenAutoMenuItem && this._keyboardAutoMenuItem && this._speakerQuickItem)
+        const wantKeyboard = !!this._keyboard?.available;
+        if (this._screenAutoMenuItem && (!wantKeyboard || this._keyboardAutoMenuItem) && this._speakerQuickItem)
             return;
         this._menuAttempts = 0;
         this._menuSetupId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100,
@@ -455,7 +473,8 @@ export default class LuxCapacitorExtension extends Extension {
                     this._addKeyboardAutoSwitch(keyboard);
 
                 this._menuAttempts++;
-                if ((this._screenAutoMenuItem && this._keyboardAutoMenuItem && this._speakerQuickItem) ||
+                const needKeyboard = !!this._keyboard?.available;
+                if ((this._screenAutoMenuItem && (!needKeyboard || this._keyboardAutoMenuItem) && this._speakerQuickItem) ||
                     this._menuAttempts >= 100) {
                     this._menuSetupId = 0;
                     return GLib.SOURCE_REMOVE;

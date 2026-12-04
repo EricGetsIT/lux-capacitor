@@ -17,7 +17,7 @@ set -euo pipefail
 case "${1:-}" in
     --help|-h)
         echo 'Lux Capacitor for Ubuntu, Debian, Fedora, Arch and openSUSE.'
-        echo 'Supports GNOME Shell 50 or 51 and KDE Plasma 6.2 or newer.'
+        echo 'Supports GNOME Shell 50/51 (extension) and KDE Plasma, Cinnamon, Xfce, older GNOME, and other desktops (service).'
         echo 'Run: bash ./Install-Lux-Capacitor.run (normal desktop user, no sudo).'
         echo 'Verify only: bash ./Install-Lux-Capacitor.run --check'
         echo 'Includes automatic screen and keyboard brightness and the resume hook.'
@@ -54,9 +54,9 @@ __LUX_CAPACITOR_PAYLOAD__
 
 def build():
     OUTPUT.parent.mkdir(exist_ok=True)
-    files = [SOURCE / name for name in ['install.sh', 'packages.sh', 'setup.sh', 'setup-kde.sh', 'install-resume-hook.sh',
-        'kde/lux-capacitor.service', 'kde/lux-capacitor-settings.desktop',
-        '90-restart-iio-sensor-proxy', '50-lux-capacitor-restart.conf', 'README.md', 'LICENSE']]
+    files = [SOURCE / name for name in ['install.sh', 'packages.sh', 'setup.sh', 'setup-service.sh', 'install-resume-hook.sh',
+        'service/lux-capacitor.service', 'service/lux-capacitor-settings.desktop', 'service/lux-capacitor-autostart.desktop',
+        'lux-capacitor-resume.service', '90-restart-iio-sensor-proxy', '50-lux-capacitor-restart.conf', 'README.md', 'LICENSE']]
     # setup.sh compiles the schema in a checkout; every install compiles its own.
     extension = sorted(p for p in (SOURCE / UUID).rglob('*')
         if p.is_file() and p.name != 'gschemas.compiled')

@@ -6,9 +6,18 @@ import Gtk from 'gi://Gtk';
 import {
     limitedCurve, normalizeLightReading, parseAnchors, preferredBrightness, removePreference,
 } from './brightnessModel.js';
+import {
+    detectLocation, resolveLightSource, sunElevation, sunElevationToLux,
+} from './lightSource.js';
 
 const SPEEDS = [['subtle', 'Subtle'], ['normal', 'Normal'], ['fast', 'Fast']];
 const SENSITIVITIES = [['low', 'Low'], ['normal', 'Normal'], ['high', 'High']];
+const LIGHT_SOURCES = [
+    ['auto', 'Auto (sensor, then sun)'],
+    ['sensor', 'Ambient light sensor'],
+    ['sun', 'Sun position'],
+    ['camera', 'Webcam (beta)'],
+];
 const IDLE_TIMEOUTS = [[0, 'Off'], [5, '5 seconds'], [10, '10 seconds'],
     [30, '30 seconds'], [60, '1 minute'], [300, '5 minutes']];
 const GRAPH_MAX_LUX = 2000;
@@ -37,6 +46,27 @@ function comboRow(settings, track, key, title, subtitle, choices) {
     });
     track(settings, `changed::${key}`, sync);
     return row;
+}
+
+function buttonRow(title, onActivated, {destructive = false} = {}) {
+    if (Adw.ButtonRow) {
+        const row = new Adw.ButtonRow({title});
+        if (destructive)
+            row.add_css_class('destructive-action');
+        row.connect('activated', onActivated);
+        return row;
+    }
+    const button = new Gtk.Button({label: title, valign: Gtk.Align.CENTER, hexpand: true});
+    if (destructive)
+        button.add_css_class('destructive-action');
+    button.connect('clicked', onActivated);
+    return new Adw.PreferencesRow({child: button, activatable: false});
+}
+
+function accentColor(style) {
+    if (typeof style.get_accent_color_rgba === 'function')
+        return style.get_accent_color_rgba();
+    return {red: 0.21, green: 0.52, blue: 0.89};
 }
 
 function spinRow(settings, track, key, title, subtitle, min, max, onChanged = () => {}) {
@@ -122,14 +152,32 @@ function curveGraph(window, settings, track) {
     const area = new Gtk.DrawingArea({content_height: 180, hexpand: true,
         margin_top: 12, margin_bottom: 12, margin_start: 12, margin_end: 12});
     const nowLabel = new Gtk.Label({css_classes: ['dim-label'], margin_bottom: 12});
+    let sensorLux = null;
     let currentLux = null;
     let currentBrightness = null;
     let anchors;
     let limits;
     const refresh = () => {
+        const configured = settings.get_string('light-source');
+        const active = resolveLightSource(configured, sensorLux !== null);
+        if (active === 'sensor') {
+            currentLux = sensorLux;
+        } else if (active === 'sun' || active === 'camera') {
+            const loc = detectLocation({settings});
+            currentLux = sunElevationToLux(sunElevation(new Date(), loc.latitude, loc.longitude));
+        } else {
+            currentLux = null;
+        }
         currentBrightness = currentLux === null ? null : preferredBrightness(currentLux, anchors, limits);
-        nowLabel.label = currentLux === null ? 'No light sensor found' :
-            `Now: ${Math.round(currentLux)} lux → ${Math.round(currentBrightness * 100)}%`;
+        if (currentLux === null) {
+            nowLabel.label = 'No light sensor found';
+        } else if (active === 'sun') {
+            nowLabel.label = `Sun estimate: ${Math.round(currentLux)} lux → ${Math.round(currentBrightness * 100)}%`;
+        } else if (active === 'camera') {
+            nowLabel.label = `Camera mode (sun fallback: ${Math.round(currentLux)} lux → ${Math.round(currentBrightness * 100)}%)`;
+        } else {
+            nowLabel.label = `Now: ${Math.round(currentLux)} lux → ${Math.round(currentBrightness * 100)}%`;
+        }
         area.queue_draw();
     };
     const syncSettings = () => {
@@ -141,12 +189,15 @@ function curveGraph(window, settings, track) {
         refresh();
     };
     syncSettings();
-    for (const key of ['anchors', 'screen-min-brightness', 'screen-max-brightness'])
+    for (const key of ['anchors', 'screen-min-brightness', 'screen-max-brightness',
+        'light-source', 'use-manual-location', 'manual-latitude', 'manual-longitude'])
         track(settings, `changed::${key}`, syncSettings);
-    track(Adw.StyleManager.get_default(), 'notify::accent-color', () => area.queue_draw());
+    const style = Adw.StyleManager.get_default();
+    if (typeof style.get_accent_color_rgba === 'function')
+        track(style, 'notify::accent-color', () => area.queue_draw());
     watchLight(window, track, lux => {
-        if (currentLux !== lux) {
-            currentLux = lux;
+        if (sensorLux !== lux) {
+            sensorLux = lux;
             refresh();
         }
     });
@@ -157,12 +208,12 @@ function curveGraph(window, settings, track) {
         const pad = 8;
         const width = fullWidth - left - pad;
         const height = fullHeight - 2 * pad;
-        const maxLux = Math.max(GRAPH_MAX_LUX, currentLux ?? 0);
+        const maxLux = Math.max(GRAPH_MAX_LUX, currentLux ?? 0, ...anchors.map(a => a.lux));
         const logMax = Math.log1p(maxLux);
         const toX = lux => Math.log1p(lux) / logMax * width;
         cr.translate(left, pad);
         const fg = area.get_color();
-        const accent = Adw.StyleManager.get_default().get_accent_color_rgba();
+        const accent = accentColor(style);
         const plot = brightness => {
             for (let px = 0; px <= width; px += 2) {
                 const lux = Math.expm1(px / width * logMax);
@@ -279,7 +330,8 @@ function addLearnedPoints(group, window, settings, track, footer) {
     track(settings, 'changed::anchors', rebuild);
 }
 
-export function buildPreferences(window, settings, {kde = false} = {}) {
+export function buildPreferences(window, settings, {service = false, kde = false} = {}) {
+    const standalone = service || kde;
     window._settings = settings;
     const page = new Adw.PreferencesPage();
     const connections = [];
@@ -287,7 +339,7 @@ export function buildPreferences(window, settings, {kde = false} = {}) {
         connections.push([object, object.connect(signal, callback)]);
     }
 
-    if (kde) {
+    if (standalone) {
         const auto = new Adw.PreferencesGroup({title: 'Auto Brightness'});
         for (const [title, key] of [['Screen', 'enabled'], ['Keyboard', 'keyboard-auto-enabled']]) {
             const row = new Adw.SwitchRow({title});
@@ -325,20 +377,60 @@ export function buildPreferences(window, settings, {kde = false} = {}) {
         description: 'The dashed curve is the default. The ring marks current light on the solid Auto curve. ' +
             'Remove dots individually or turn screen Auto off to clear them all.'});
     learned.add(curveGraph(window, settings, track));
-    const resetScreen = new Adw.ButtonRow({title: 'Reset Learned Screen Brightness'});
-    resetScreen.add_css_class('destructive-action');
-    resetScreen.connect('activated', () => {
+    const resetScreen = buttonRow('Reset Learned Screen Brightness', () => {
         settings.set_string('anchors', '[]');
         settings.set_string('anchor-unit', '');
         window.add_toast(new Adw.Toast({title: 'Learned screen brightness reset'}));
-    });
+    }, {destructive: true});
     addLearnedPoints(learned, window, settings, track, resetScreen);
     page.add(learned);
+
+    const lightSourceGroup = new Adw.PreferencesGroup({title: 'Light source',
+        description: 'Used when your laptop has no ambient light sensor, or if you prefer sun or webcam estimates.'});
+    lightSourceGroup.add(comboRow(settings, track, 'light-source', 'Source',
+        'Auto uses the light sensor when available and falls back to sun position', LIGHT_SOURCES));
+    const camInterval = spinRow(settings, track, 'camera-interval-minutes', 'Webcam interval (minutes)',
+        'Briefly activates the webcam (indicator light blinks) and uses a little battery', 1, 30);
+    lightSourceGroup.add(camInterval);
+    const manualLoc = new Adw.SwitchRow({title: 'Manual location'});
+    settings.bind('use-manual-location', manualLoc, 'active', Gio.SettingsBindFlags.DEFAULT);
+    lightSourceGroup.add(manualLoc);
+    const latRow = Adw.SpinRow.new_with_range(-90, 90, 0.1);
+    Object.assign(latRow, {title: 'Latitude', digits: 2});
+    const lonRow = Adw.SpinRow.new_with_range(-180, 180, 0.1);
+    Object.assign(lonRow, {title: 'Longitude', digits: 2});
+    const bindDouble = (row, key) => {
+        const sync = () => { row.value = settings.get_double(key); };
+        sync();
+        row.connect('notify::value', () => {
+            if (Math.abs(row.value - settings.get_double(key)) > 1e-4)
+                settings.set_double(key, row.value);
+        });
+        track(settings, `changed::${key}`, sync);
+    };
+    bindDouble(latRow, 'manual-latitude');
+    bindDouble(lonRow, 'manual-longitude');
+    lightSourceGroup.add(latRow);
+    lightSourceGroup.add(lonRow);
+    const syncLocationUI = () => {
+        const isManual = settings.get_boolean('use-manual-location');
+        const loc = detectLocation({settings});
+        manualLoc.subtitle = isManual
+            ? `Using ${loc.latitude.toFixed(1)}°, ${loc.longitude.toFixed(1)}°`
+            : `Auto (${loc.source === 'timezone' ? loc.timezone : loc.source}: ${loc.latitude.toFixed(1)}°, ${loc.longitude.toFixed(1)}°)`;
+        latRow.visible = isManual;
+        lonRow.visible = isManual;
+        camInterval.visible = settings.get_string('light-source') === 'camera';
+    };
+    syncLocationUI();
+    for (const key of ['light-source', 'use-manual-location', 'manual-latitude', 'manual-longitude'])
+        track(settings, `changed::${key}`, syncLocationUI);
+    page.add(lightSourceGroup);
 
     const keyboard = new Adw.PreferencesGroup({title: 'Keyboard',
         description: 'Fn+Space and the keyboard slider always switch to a manual level ' +
             'and turn keyboard Auto off.'});
-    if (!kde) {
+    if (!standalone) {
         keyboard.add(comboRow(settings, track, 'keyboard-idle-timeout', 'Turn off when idle',
             'Only Auto\'s light; comes back on input',
             IDLE_TIMEOUTS));
@@ -346,16 +438,15 @@ export function buildPreferences(window, settings, {kde = false} = {}) {
     keyboard.add(spinRow(settings, track, 'keyboard-dark-lux', 'Dark threshold',
         'Auto lights the keyboard below this many lux, and turns it off above 2.5× this',
         1, 200));
-    const resetKeyboard = new Adw.ButtonRow({title: 'Reset Keyboard Settings'});
-    resetKeyboard.connect('activated', () => {
-        for (const key of kde ? ['keyboard-dark-lux'] : KEYBOARD_KEYS)
+    const resetKeyboard = buttonRow('Reset Keyboard Settings', () => {
+        for (const key of standalone ? ['keyboard-dark-lux'] : KEYBOARD_KEYS)
             settings.reset(key);
         window.add_toast(new Adw.Toast({title: 'Keyboard settings reset'}));
     });
     keyboard.add(resetKeyboard);
     page.add(keyboard);
 
-    if (!kde) {
+    if (!standalone) {
         const popups = new Adw.PreferencesGroup({title: 'Popups'});
         const numbers = new Adw.SwitchRow({title: 'Show percentages',
             subtitle: 'Numbers on the brightness, volume and keyboard popups'});

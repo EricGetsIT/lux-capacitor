@@ -1,12 +1,12 @@
 # Lux Capacitor
 
-**Automatic screen and keyboard brightness for Framework laptops running GNOME Shell 50 or 51 or KDE Plasma 6.2+ on Ubuntu, Debian, Fedora, Arch or openSUSE.** Great lux, no flux.
+**Automatic screen and keyboard brightness for Linux laptops running GNOME Shell, KDE Plasma, Cinnamon, Xfce, MATE, Budgie, and other desktops on Ubuntu, Debian, Fedora, Arch or openSUSE.** Great lux, no flux.
 
-[Download the latest release](https://github.com/EricGetsIT/lux-capacitor/releases/latest) · [Installation instructions](#install) · [Startup and recovery](#startup-and-recovery) · [Quick Settings screenshots](#quick-settings-controls) · [KDE Plasma](#kde-plasma)
+[Download the latest release](https://github.com/EricGetsIT/lux-capacitor/releases/latest) · [Installation instructions](#install) · [Startup and recovery](#startup-and-recovery) · [Quick Settings screenshots](#quick-settings-controls) · [KDE Plasma & other desktops](#kde-plasma-and-other-desktops)
 
-I built this for my **Framework Laptop 13 (AMD Ryzen AI 300 Series)** and tested it on Ubuntu and Fedora. It handles the Framework keyboard backlight and gets the ambient-light sensor working again after suspend. I haven't tested other Framework models yet. This is my community project, not an official Framework product.
+I built this for my **Framework Laptop 13 (AMD Ryzen AI 300 Series)** and tested it on Ubuntu and Fedora. It handles ambient light sensors, keyboard backlights, and Framework suspend recovery, and also supports other Linux laptops (including laptops without an ambient light sensor via sun-position or opt-in webcam estimates). This is my community project, not an official Framework product.
 
-Lux Capacitor adjusts brightness to ambient light, adds separate screen and keyboard Auto controls to Quick Settings, and restores sensor readings after suspend on supported Framework laptops. On GNOME it is a Shell extension; on KDE Plasma it is a small background service with its own settings app. Both share the same settings and learned brightness, and both use an optional system resume hook. Other desktops are not supported.
+Lux Capacitor adjusts brightness to ambient light, adds separate screen and keyboard Auto controls, and restores sensor readings after suspend on supported Framework laptops. On GNOME Shell 50 and 51 it runs as a Shell extension; on KDE Plasma 6.2+, older GNOME (46–49), Cinnamon, Xfce, MATE, Budgie, and other desktops it runs as a small background service with its own settings app. Both share the same settings and learned brightness, and both use an optional system resume hook.
 
 **GNOME's built-in Automatic Brightness must stay off while Lux Capacitor is enabled.** The extension turns it off automatically and keeps it off to prevent two controllers from competing. Use the extension's screen Auto switch instead. Disabling the extension restores the previous native setting; if it was already off, it stays off. Turning only the extension's screen Auto switch off does not hand control back to native automatic brightness.
 
@@ -19,9 +19,9 @@ Lux Capacitor adjusts brightness to ambient light, adds separate screen and keyb
 | Framework Laptop 13 (AMD Ryzen AI 300 Series), Ubuntu 26.04.1, KDE Plasma 6.6 | v0.3.0 (beta): I checked screen Auto following the light and learning from Plasma's slider and brightness keys, keyboard Auto, Fn+Space, battery dimming, lock and unlock, and the settings app. |
 | Framework Laptop 13 (AMD Ryzen AI 300 Series), Ubuntu 26.04.1, GNOME Shell 50 | v0.3.2: covering and uncovering the sensor dimmed after about 4 s, stopped the moment light returned, and brightened about 1.5 s later; the settings window showed the current light and removed single learned points. v0.3.1: after waking with the lid open, the screen held its level while the sensor started up, then eased to the room light instead of dipping. v0.3.0: after the shared code split for KDE, I rechecked screen Auto and learning, the brightness keys, Fn+Space, lock and unlock, and the settings window. v0.2.9: I checked the Show percentages switch on the brightness, volume and keyboard popups. I checked the v0.2.7 keyboard controller on GNOME 50.1. Changing the keyboard level while docked kept the backlight off until I opened the lid. Keyboard Auto resumed on opening, and one Fn+Space press after idle stepped from 20% to 50%. Earlier checks include battery dimming and the lock screen on v0.2.6. |
 | Other Framework models | I haven't tested these yet. They need compatible light-sensor and keyboard-backlight interfaces. |
-| Debian 13, Arch, openSUSE, and Fedora KDE | Not hardware-tested. The installer supports them, and the automated checks, including a real install of every required package, pass in Debian 13, Arch and openSUSE Tumbleweed containers. Debian 13's GNOME 48 is too old, so on Debian only the KDE path applies. |
-| GNOME versions other than 50 and 51, Plasma older than 6.2, Xfce, Cinnamon | Not supported by this release. |
-| Other laptops with GNOME 50 or 51 | Not hardware-tested. Screen control needs an ambient-light sensor supported by iio-sensor-proxy. Keyboard behavior targets Framework's `chromeos::kbd_backlight` interface. |
+| Debian 13, Ubuntu 24.04 LTS, Arch, openSUSE, and Fedora KDE | Not hardware-tested. The installer supports them, and the automated checks (including real package installs) pass in Ubuntu 24.04, Ubuntu 26.04, Debian 13, Fedora 44/45, Arch, and openSUSE Tumbleweed containers. |
+| GNOME 46–49, Cinnamon, Xfce, MATE, Budgie, and other desktops | Beta (standalone service mode using `systemd-logind` backlight control and DRM-connected backlight discovery). |
+| Other Linux laptops (ThinkPad, Dell, ASUS, HP, etc.) | Not hardware-tested. Discovers `/sys/class/leds/*kbd_backlight` dynamically, scales UPower keyboard ranges, and falls back to sun position (or opt-in webcam) when no hardware ambient light sensor is present. |
 
 I installed this repeatedly on the same Framework laptop while switching between Ubuntu and Fedora, and checked the hardware behavior myself. The automated checks (Ubuntu, Debian, Fedora, Arch and openSUSE containers) test the software, not the physical sensor or suspend. See [TESTING.md](TESTING.md) for what I've checked and what still needs testing.
 
@@ -36,7 +36,7 @@ I installed this repeatedly on the same Framework laptop while switching between
 - A settings window (Extensions app → Lux Capacitor → Settings) with transition speed, light sensitivity, minimum and maximum Auto brightness, slight dimming on battery, a graph of the learned brightness curve with the current light marked, a list of learned points that can be removed one at a time, and a reset button.
 - Keyboard settings: turn the light off after a chosen idle time (only when Auto turned it on), and the light level below which keyboard Auto lights the keyboard. Fn+Space and the keyboard slider still switch to a manual level and turn keyboard Auto off.
 - Fn+Space steps through 0%, 20%, 50%, 75%, and 100%, and turns keyboard Auto off. The laptop's firmware handles Fn+Space itself with its own levels, so its level can flash for a moment (under about 75 ms) before Lux Capacitor sets the step. After 10 seconds without input or a keyboard light change, Lux Capacitor checks the keyboard less often to save power, so the first press after that can flash for up to about 0.3 s.
-- Numeric brightness and volume displays (can be turned off in Settings), with brightness and volume OSD bars updating immediately as the Quick Settings sliders move; volume keys use steps of 5.
+- Numeric brightness and volume displays (can be turned off in Settings), with brightness and volume OSD bars updating immediately as the Quick Settings sliders move.
 - Desktop idle dimming preserves keyboard Auto.
 - Resume recovery reinitializes the Framework `i2c-FRMW0005:*` sensor and restarts iio-sensor-proxy. On other hardware the hook only restarts the sensor service.
 
@@ -51,13 +51,14 @@ These screenshots are from my Framework laptop on Ubuntu. Click the arrow beside
 
 Keyboard Auto can leave the backlight at 0% when the room is bright enough. The screenshots show the controls; the keyboard percentage reflects the current backlight level.
 
-## KDE Plasma
+## KDE Plasma and other desktops
 
-On Plasma, Lux Capacitor runs as the systemd user service `lux-capacitor.service`, which starts only in Plasma sessions, so a laptop with both desktops uses the extension in GNOME and the service in Plasma. It sets brightness through Plasma's own brightness service, so Plasma's slider, brightness keys and popup stay in step, and moving the slider or pressing the keys teaches screen Auto just as on GNOME. Plasma has no built-in automatic brightness to turn off.
+On KDE Plasma 6.2+, older GNOME (46–49), Cinnamon, Xfce, MATE, Budgie, and other desktops, Lux Capacitor runs as the systemd user service `lux-capacitor.service` (with an XDG autostart fallback for desktops that don't activate `graphical-session.target`). It skips starting when GNOME Shell 50 or 51 is active, so a laptop with both GNOME and another desktop never runs two controllers.
 
-Open **Lux Capacitor** from the application menu to change settings. It has the same options as on GNOME, plus **Screen** and **Keyboard** Auto switches, since Plasma has no Quick Settings. Two GNOME options are not available on Plasma: **Turn off when idle**, because Plasma on Wayland doesn't report idle time to apps, and **Show percentages**, because Plasma draws its own popups. A keyboard light change made by Plasma itself, such as its keyboard slider, counts as a manual choice and turns keyboard Auto off. Because Plasma can't say whether you're typing, the keyboard is checked less often after 10 seconds without a keyboard light change, so the first Fn+Space press after that can show the firmware's level for up to about 0.3 s.
+- **On KDE Plasma:** sets brightness through Plasma's `org.kde.ScreenBrightness` service so Plasma's slider, keys, and popups stay in step, and ignores PowerDevil's idle dimming (`DimDisplay`).
+- **On other desktops (generic mode, beta):** picks the active DRM-connected backlight in `/sys/class/backlight/`, keeps a safe non-zero minimum floor so 0% never turns the panel off, writes via `systemd-logind` without root, and learns manual brightness changes that hold for 10 seconds while active and unlocked. On GNOME 46–49 it also turns off GNOME's built-in automatic brightness while running and restores it on stop.
 
-KDE support is new in 0.3.0 and is marked beta until it has been tested on more systems.
+Open **Lux Capacitor** from the application menu to change settings. It has the same options as on GNOME, plus **Screen** and **Keyboard** Auto switches. Two GNOME-extension-only options are not available in service mode: **Turn off when idle** and **Show percentages**.
 
 <p>
   <img src="screenshots/settings-kde.png" alt="Lux Capacitor settings app on KDE Plasma with Screen and Keyboard Auto switches above the screen options, the learned brightness graph and the keyboard options" width="420">
@@ -84,6 +85,14 @@ On GNOME, open Extensions, then Lux Capacitor → Settings, or run `gnome-extens
 | Reset Learned Screen Brightness | Forgets all your adjustments and returns to the default curve. Turning screen Auto off in Quick Settings does the same. | — |
 
 To teach screen Auto, keep it on and move the brightness slider or press the brightness keys. Auto remembers that level for the current light, keeps following the light, and never makes the screen dimmer as the room gets brighter.
+
+### Light source
+
+| Setting | What it does | Default |
+| --- | --- | --- |
+| Source | Choose **Auto** (ambient light sensor when available, otherwise sun position), **Ambient light sensor**, **Sun position**, or **Webcam (beta)**. Works on laptops and PCs with no hardware light sensor. | Auto |
+| Webcam interval | Minutes between brief webcam light samples in Webcam mode (1–30). Briefly triggers the camera indicator light and falls back to sun position if the camera is busy or unavailable. | 5 minutes |
+| Manual location | Override the automatic location (GNOME Night Light coordinates or system time zone) with manual latitude and longitude for sun-based brightness. | Off |
 
 ### Keyboard
 
@@ -112,7 +121,9 @@ bash Install-Lux-Capacitor.run --check
 bash Install-Lux-Capacitor.run
 ```
 
-The installer detects GNOME Shell 50 or 51 and KDE Plasma 6.2 or newer, and sets up Lux Capacitor for each one it finds. It installs dependencies with apt on Ubuntu and Debian, dnf on Fedora, pacman on Arch, or zypper on openSUSE (derivatives such as Linux Mint or EndeavourOS are recognized), and requests sudo to install the system resume hook and sensor-service restart policy. Log out and back in afterward. Both Auto controls start enabled on a fresh installation. The installer preserves existing brightness settings, and on GNOME sets the volume step to 5.
+The installer detects GNOME Shell 50 or 51 (extension), KDE Plasma 6.2+ (service), and GNOME 46–49 or other graphical desktops (service in generic mode, beta), and sets up Lux Capacitor for each one it finds. It installs dependencies with apt on Ubuntu and Debian, dnf on Fedora, pacman on Arch, or zypper on openSUSE (derivatives such as Linux Mint, Bazzite, or EndeavourOS are recognized), and requests sudo to install the system resume hook and sensor-service restart policy. Log out and back in afterward. Both Auto controls start enabled on a fresh installation. The installer preserves existing brightness settings.
+
+The installer has beta support for atomic Fedora derivatives such as Bazzite, Silverblue and Kinoite, where it layers missing packages with `rpm-ostree` and asks you to reboot and run it again.
 
 From a source checkout, run `bash install.sh` instead.
 
@@ -138,11 +149,15 @@ After logging back in, run these as your desktop user:
 gnome-extensions info lux-capacitor@extensions   # GNOME
 systemctl --user status lux-capacitor          # Plasma
 systemctl show iio-sensor-proxy.service -p ActiveState -p Restart -p RestartUSec -p DropInPaths
-test -x /usr/lib/systemd/system-sleep/90-restart-iio-sensor-proxy && echo 'Resume hook installed'
+if [ -e /run/ostree-booted ]; then
+    systemctl is-enabled lux-capacitor-resume.service
+else
+    test -x /usr/lib/systemd/system-sleep/90-restart-iio-sensor-proxy && echo 'Resume hook installed'
+fi
 gdbus call --system --dest net.hadess.SensorProxy --object-path /net/hadess/SensorProxy --method org.freedesktop.DBus.Properties.Get net.hadess.SensorProxy HasAmbientLight
 ```
 
-On a supported laptop with the full install, look for an active extension and sensor service, `Restart=on-failure`, a five-second delay, the project’s drop-in, and a `true` sensor result. To check wake recovery, suspend normally, wake the laptop, cover and uncover the sensor with Auto on, and inspect `journalctl -b -u systemd-suspend.service -u iio-sensor-proxy.service`. On the tested Framework 13, the sleep hook logs `Reinitialized ambient-light sensor` followed by the device name.
+On a supported laptop with the full install, look for an active extension and sensor service, `Restart=on-failure`, a five-second delay, the project’s drop-in, and a `true` sensor result. To check wake recovery, suspend normally, wake the laptop, cover and uncover the sensor with Auto on, and inspect `journalctl -b -u systemd-suspend.service -u lux-capacitor-resume.service -u iio-sensor-proxy.service`. On the tested Framework 13, the sleep hook logs `Reinitialized ambient-light sensor` followed by the device name.
 
 ## Disable and remove
 
@@ -152,15 +167,25 @@ On GNOME, disable it using GNOME Extensions, or run:
 gnome-extensions disable lux-capacitor@extensions
 ```
 
-On Plasma, stop and disable the service, or remove the Plasma part completely:
+On Plasma or other service-mode desktops, stop and disable the service, or remove the service files completely:
 
 ```sh
 systemctl --user disable --now lux-capacitor.service
-rm -rf ~/.local/share/lux-capacitor ~/.config/systemd/user/lux-capacitor.service ~/.local/share/applications/lux-capacitor-settings.desktop
+rm -rf ~/.local/share/lux-capacitor ~/.config/systemd/user/lux-capacitor.service ~/.config/autostart/lux-capacitor-autostart.desktop ~/.local/share/applications/lux-capacitor-settings.desktop
 systemctl --user daemon-reload
 ```
 
-Disabling the extension or the service leaves the system recovery files installed. To remove the files installed by Lux Capacitor:
+Disabling the extension or the service leaves the system recovery files installed. On atomic systems, disable the resume unit before removing its files.
+
+```sh
+sudo systemctl disable lux-capacitor-resume.service
+sudo rm /etc/systemd/system/lux-capacitor-resume.service
+sudo rm -rf /etc/lux-capacitor
+sudo rm -f /etc/systemd/system/iio-sensor-proxy.service.d/50-lux-capacitor-restart.conf
+sudo systemctl daemon-reload
+```
+
+On other systems, remove the sleep hook and drop-in.
 
 ```sh
 sudo rm /usr/lib/systemd/system-sleep/90-restart-iio-sensor-proxy

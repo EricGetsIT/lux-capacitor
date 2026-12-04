@@ -50,8 +50,10 @@ export function pickDisplay(displays) {
     return displays.find(display => display.proxy.IsInternal) ?? displays[0] ?? null;
 }
 
+const IGNORED_CONTEXTS = new Set([CONTEXT, 'DimDisplay', 'BrightnessControl']);
+
 export function isUserChange(context) {
-    return context !== CONTEXT;
+    return !IGNORED_CONTEXTS.has(context);
 }
 
 export class KdeScreenBackend {

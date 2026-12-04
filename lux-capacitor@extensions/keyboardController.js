@@ -10,7 +10,48 @@ const INTERFACE = 'org.gnome.SettingsDaemon.Power.Keyboard';
 const UPOWER_NAME = 'org.freedesktop.UPower';
 const UPOWER_KEYBOARD = 'org.freedesktop.UPower.KbdBacklight';
 const UPOWER_PATH = '/org/freedesktop/UPower/KbdBacklight';
-const BACKLIGHT_PATH = '/sys/class/leds/chromeos::kbd_backlight/brightness';
+const LEDS_DIR = '/sys/class/leds';
+const FRAMEWORK_LED = 'chromeos::kbd_backlight';
+const BACKLIGHT_PATH = `${LEDS_DIR}/${FRAMEWORK_LED}/brightness`;
+
+/** Discover a keyboard backlight LED under sysfs, preferring Framework's if present. */
+export function discoverKeyboardBacklight(ledsDir = LEDS_DIR) {
+    try {
+        const dir = Gio.File.new_for_path(ledsDir);
+        const iter = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        const matches = [];
+        let info;
+        while ((info = iter.next_file(null)) !== null) {
+            const name = info.get_name();
+            if (name.includes('kbd_backlight'))
+                matches.push(name);
+        }
+        iter.close(null);
+        if (!matches.length)
+            return null;
+        matches.sort((a, b) => (a === FRAMEWORK_LED ? -1 : b === FRAMEWORK_LED ? 1 : a.localeCompare(b)));
+        const name = matches[0];
+        let maxBrightness = null;
+        try {
+            const [ok, bytes] = Gio.File.new_for_path(`${ledsDir}/${name}/max_brightness`).load_contents(null);
+            if (ok) {
+                const parsed = Number(new TextDecoder().decode(bytes).trim());
+                if (Number.isInteger(parsed) && parsed > 0)
+                    maxBrightness = parsed;
+            }
+        } catch {
+            // Optional; UPower or GNOME will supply the range.
+        }
+        return {
+            name,
+            path: `${ledsDir}/${name}/brightness`,
+            maxBrightness,
+            isFramework: name === FRAMEWORK_LED,
+        };
+    } catch {
+        return null;
+    }
+}
 
 const KEYBOARD_XML = `
 <node>
@@ -34,14 +75,14 @@ const UPowerKeyboardProxy = Gio.DBusProxy.makeProxyWrapper(`
   </interface>
 </node>`);
 
-function rawBrightness(level, max) {
-    return Math.round(toHardware(level) * max / 100);
+function rawBrightness(level, max, cap = true) {
+    return Math.round(toHardware(level, cap) * max / 100);
 }
 
-function scaledLevel(raw, max) {
+function scaledLevel(raw, max, cap = true) {
     if (max <= 0 || !Number.isInteger(raw) || raw < 0 || raw > max)
         return null;
-    return fromHardware(Math.round(raw * 100 / max));
+    return fromHardware(Math.round(raw * 100 / max), cap);
 }
 
 // Fn+Space is handled by the EC and never reaches the OS as a key event,
@@ -94,33 +135,34 @@ export function isLevel(level) {
 }
 
 /** The level to write to the hardware for a 0-100 keyboard brightness. */
-export function toHardware(level) {
-    return Math.min(level, HARDWARE_MAX);
+export function toHardware(level, cap = true) {
+    return cap ? Math.min(level, HARDWARE_MAX) : level;
 }
 
 /** The 0-100 keyboard brightness that a hardware reading stands for. */
-export function fromHardware(level) {
-    return level === HARDWARE_MAX ? 100 : level;
+export function fromHardware(level, cap = true) {
+    return cap && level === HARDWARE_MAX ? 100 : level;
 }
 
 function clampLevel(level) {
     return Math.max(0, Math.min(100, Math.round(level)));
 }
 
-function validLevel(level) {
+function validLevel(level, cap = true) {
     if (!Number.isFinite(level) || level < 0 || level > 100)
         throw new RangeError('keyboard brightness must be between 0 and 100');
-    return fromHardware(clampLevel(level));
+    return fromHardware(clampLevel(level), cap);
 }
 
-function nextLevel(current, max) {
+function nextLevel(current, max, cap = true) {
     // Several presets can round to the same step on a coarse keyboard.
     return MANUAL_LEVELS.find(level => level > current &&
-        (max >= 100 || rawBrightness(level, max) > rawBrightness(current, max))) ?? MANUAL_LEVELS[0];
+        (max >= 100 || rawBrightness(level, max, cap) > rawBrightness(current, max, cap))) ?? MANUAL_LEVELS[0];
 }
 
-function previousLevel(current) {
-    return [...MANUAL_LEVELS].reverse().find(level => level < current) ??
+function previousLevel(current, max = 100, cap = true) {
+    return [...MANUAL_LEVELS].reverse().find(level => level < current &&
+        (max >= 100 || rawBrightness(level, max, cap) < rawBrightness(current, max, cap))) ??
         MANUAL_LEVELS[0];
 }
 
@@ -149,9 +191,14 @@ export function automaticKeyboardTarget(lux, wasLit = false, darkLux = DEFAULT_D
 /** Keyboard-backlight control, including firmware hotkey fallback. */
 export class KeyboardController {
     constructor({settings, backend = 'gnome', onChanged = () => {}, onManualChanged = () => {},
-        isDimming = () => false, idleMonitor = null}) {
+        isDimming = () => false, idleMonitor = null, backlight = undefined}) {
         this._settings = settings;
         this._backend = backend;
+        const detected = backlight === undefined ? discoverKeyboardBacklight() : backlight;
+        this._backlightPath = detected?.path ?? BACKLIGHT_PATH;
+        this._sysfsMax = detected?.maxBrightness ?? null;
+        // Apply the Framework 99% EC-lock workaround only on Framework hardware (or when unknown in tests).
+        this._capHardware = detected ? !!detected.isFramework : true;
         this._hardwareMax = backend === 'upower' ? 0 : 100;
         this._idleMonitor = idleMonitor;
         this._idleWatchId = 0;
@@ -191,7 +238,7 @@ export class KeyboardController {
         this._waitingForWakeLux = false;
         this._generation = 0;
         this._notificationSerial = 0;
-        this._file = Gio.File.new_for_path(BACKLIGHT_PATH);
+        this._file = Gio.File.new_for_path(this._backlightPath);
     }
 
     get autoEnabled() {
@@ -515,7 +562,7 @@ export class KeyboardController {
     // remapped preset lands it can still be read, so only that level is
     // ignored while settling; any other change is another key press.
     setManualLevel(level, showOSD = false, reason = 'manual slider', staleLevel = null) {
-        const next = validLevel(level);
+        const next = validLevel(level, this._capHardware);
         if (next > 0)
             this._lastLitLevel = next;
         this.setAutoEnabled(false, reason);
@@ -580,7 +627,7 @@ export class KeyboardController {
                 this._propertiesId = proxy.connect('g-properties-changed',
                     () => {
                         this._notificationSerial++;
-                        if (!this._hasOwnWrite(fromHardware(proxy.Brightness)))
+                        if (!this._hasOwnWrite(fromHardware(proxy.Brightness, this._capHardware)))
                             this._busChangeUntil = GLib.get_monotonic_time() +
                                 300_000;
                     });
@@ -621,7 +668,7 @@ export class KeyboardController {
             if (owner) {
                 try {
                     [this._hardwareMax] = this._proxy.GetMaxBrightnessSync();
-                    level = scaledLevel(this._proxy.GetBrightnessSync()[0], this._hardwareMax);
+                    level = scaledLevel(this._proxy.GetBrightnessSync()[0], this._hardwareMax, this._capHardware);
                 } catch (error) {
                     console.warn(`Lux Capacitor: UPower keyboard backlight unavailable: ${error}`);
                 }
@@ -630,7 +677,10 @@ export class KeyboardController {
             this._lastActual = level ?? null;
             this._smoothLevel = this._lastActual;
         } else {
-            level = fromHardware(this._proxy.Brightness);
+            level = fromHardware(this._proxy.Brightness, this._capHardware);
+            // Non-Framework laptops without sysfs polling still need an initial level for Auto ramps.
+            if (isLevel(level) && this._lastActual === null && this._pollStopped)
+                this._lastActual = level;
         }
         const available = !!owner && isLevel(level);
         this._available = available;
@@ -677,7 +727,7 @@ export class KeyboardController {
         const [hardwareLevel, source] = parameters.deep_unpack();
         if (!isLevel(hardwareLevel))
             return;
-        this._onBrightnessChanged(fromHardware(hardwareLevel), source);
+        this._onBrightnessChanged(fromHardware(hardwareLevel, this._capHardware), source);
     }
 
     _onBrightnessChanged(rawLevel, source, raw = null) {
@@ -724,13 +774,14 @@ export class KeyboardController {
                 this._lastFirmwareEvent = null;
                 return;
             }
+            const stepMax = this._backend === 'upower' ? this._hardwareMax : (this._sysfsMax ?? 100);
             let next;
             if (source === 'StepDown')
-                next = previousLevel(before);
+                next = previousLevel(before, stepMax, this._capHardware);
             else if (source === 'StepUp')
-                next = before >= 100 ? 100 : nextLevel(before, this._hardwareMax);
+                next = before >= 100 ? 100 : nextLevel(before, stepMax, this._capHardware);
             else
-                next = nextLevel(before, this._hardwareMax);
+                next = nextLevel(before, stepMax, this._capHardware);
             this.setManualLevel(next, source === 'internal', `keyboard signal ${source}: ${rawLevel}`,
                 rawLevel);
             return;
@@ -759,14 +810,17 @@ export class KeyboardController {
 
     _onPowerSignal(level, source) {
         if (this._backend === 'upower') {
-            const percent = scaledLevel(level, this._hardwareMax);
+            const percent = scaledLevel(level, this._hardwareMax, this._capHardware);
             if (this._enabled && this._available && percent !== null)
                 this._onBrightnessChanged(percent, source, level);
             return;
         }
-        if (!this._enabled || source !== 'external' || !isLevel(level))
+        if (!this._enabled || source !== 'external')
             return;
-        level = fromHardware(level);
+        const scaled = scaledLevel(level, this._sysfsMax ?? 100, this._capHardware);
+        if (scaled === null)
+            return;
+        level = scaled;
         this._notificationSerial++;
         if (this._lidClosed) {
             this._observeClosedLidLevel(level);
@@ -808,18 +862,23 @@ export class KeyboardController {
                 const raw = new TextDecoder().decode(bytes).trim();
                 if (!/^(?:0|[1-9]\d*)$/.test(raw))
                     return;
-                level = scaledLevel(Number(raw), this._hardwareMax);
+                const pollMax = this._backend === 'upower' ? this._hardwareMax : (this._sysfsMax ?? 100);
+                level = scaledLevel(Number(raw), pollMax, this._capHardware);
                 if (level === null)
                     return;
             } catch (error) {
                 if (this._cancellable?.is_cancelled())
                     return;
                 if (error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) {
-                    // Not a Framework keyboard. Stop instead of failing and
-                    // logging on every poll; enabling again retries.
-                    console.warn(`Lux Capacitor: no keyboard backlight at ${BACKLIGHT_PATH}`);
+                    // Stop polling if no sysfs LED exists; seed _lastActual from proxy if available.
+                    console.warn(`Lux Capacitor: no keyboard backlight at ${this._backlightPath}`);
                     this._pollId = removeSource(this._pollId);
                     this._pollStopped = true;
+                    if (this._available && this._lastActual === null && isLevel(this._currentLevel)) {
+                        this._lastActual = this._currentLevel;
+                        if (this._autoEnabled)
+                            this._startRamp();
+                    }
                 } else if (!this._pollFailed) {
                     console.error(`Lux Capacitor: keyboard read failed: ${error}`);
                 }
@@ -909,7 +968,8 @@ export class KeyboardController {
                 at: GLib.get_monotonic_time(),
                 level,
             };
-            const next = nextLevel(this._currentLevel ?? previous, this._hardwareMax);
+            const next = nextLevel(this._currentLevel ?? previous,
+                this._backend === 'upower' ? this._hardwareMax : (this._sysfsMax ?? 100), this._capHardware);
             this.setManualLevel(next, true, `hardware change: ${previous} -> ${level}`, level);
         } else {
             this._currentLevel = level;
@@ -956,7 +1016,8 @@ export class KeyboardController {
             return true;
         // A coarse UPower backlight can round beyond the requested percentage.
         const end = this._backend === 'upower'
-            ? scaledLevel(rawBrightness(requested, this._hardwareMax), this._hardwareMax) : requested;
+            ? scaledLevel(rawBrightness(requested, this._hardwareMax, this._capHardware),
+                this._hardwareMax, this._capHardware) : requested;
         return level >= Math.min(previous, end) && level <= Math.max(previous, end);
     }
 
@@ -993,8 +1054,8 @@ export class KeyboardController {
         this._keepPollingFast();
         const serial = ++this._writeSerial;
         this._lastRequested = level;
-        const raw = rawBrightness(level, this._hardwareMax);
-        const echo = this._backend === 'upower' ? scaledLevel(raw, this._hardwareMax) : level;
+        const raw = rawBrightness(level, this._hardwareMax, this._capHardware);
+        const echo = this._backend === 'upower' ? scaledLevel(raw, this._hardwareMax, this._capHardware) : level;
         this._ownWrites.push({
             level: echo, raw,
             expires: GLib.get_monotonic_time() + WRITE_ECHO_US,
