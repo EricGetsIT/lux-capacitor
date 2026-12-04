@@ -683,6 +683,53 @@ test('Sensor service restart discards stale claims and resumes Auto on a fresh r
     screen.stop();
 });
 
+function restartedSensorFixture(lightLevel) {
+    const {screen, targets, sense} = screenFixture();
+    const keyboardLevels = [];
+    screen._keyboard = {onSensorLevel: lux => keyboardLevels.push(lux)};
+    Object.assign(screen._sensor, {
+        HasAmbientLight: true, LightLevel: lightLevel,
+        get_name_owner: () => ':1.21', ClaimLightRemote: callback => callback(null, null),
+    });
+    screen._onSensorOwnerChanged();
+    return {screen, targets, sense, keyboardLevels};
+}
+
+test('A zero after a claim leaves both lights alone until a real sample arrives', () => {
+    const {screen, targets, sense, keyboardLevels} = restartedSensorFixture(0);
+    const reread = screen._sensorSettleId;
+    sense(0);
+    assert(screen._lux === null && targets.length === 0 && keyboardLevels.length === 0,
+        'the placeholder reached the screen or keyboard');
+    assert(reread && screen._sensorSettleId === reread, 'repeated zero did not keep one re-read');
+    sense(321);
+    assert(screen._targetLux === 321 && targets.length === 1 && keyboardLevels.join() === '321',
+        'the real sample did not update both lights immediately');
+    assert(!GLib.MainContext.default().find_source_by_id(reread), 'the pending re-read survived');
+    screen.stop();
+});
+
+test('A persistent zero reaches both lights when the settle window ends', () => {
+    const {screen, targets, keyboardLevels} = restartedSensorFixture(0);
+    const context = GLib.MainContext.default();
+    const source = context.find_source_by_id(screen._sensorSettleId);
+    screen._sensorClaimedAt -= 5_000_000;
+    source.set_ready_time(0);
+    context.iteration(false);
+    assert(screen._targetLux === 0 && targets.length === 1 && keyboardLevels.join() === '0',
+        'the re-read did not accept darkness');
+    assert(!screen._sensorSettleId, 'the re-read was still pending');
+    screen.stop();
+});
+
+test('A non-zero first sample reaches both lights immediately', () => {
+    const {screen, targets, keyboardLevels} = restartedSensorFixture(321);
+    assert(screen._targetLux === 321 && targets.length === 1 && keyboardLevels.join() === '321',
+        'the first sample did not update both lights');
+    assert(!screen._sensorSettleId, 'a non-zero first sample scheduled a re-read');
+    screen.stop();
+});
+
 test('Contradicting preferences stored by earlier versions are cleaned up on load', () => {
     const {screen} = screenFixture('[{"lux":40,"brightness":0.9},{"lux":150,"brightness":0.3}]');
     assert(screen._anchors.length === 1 && screen._anchors[0].lux === 150, 'stored contradiction was kept');

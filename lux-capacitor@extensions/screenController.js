@@ -38,6 +38,7 @@ const SCREEN_OPTION_KEYS = ['transition-speed', 'light-sensitivity',
 
 const TICK_MS = 100;
 const MANUAL_HOLD_US = 1_500_000;
+const SENSOR_SETTLE_US = 5_000_000;
 export const BRIGHTNESS_EPSILON = 0.003;
 const SAVE_DELAY_MS = 500;
 
@@ -75,6 +76,7 @@ export class ScreenController {
         this._timerId = 0;
         this._sensorRetryId = 0;
         this._claimRetryId = 0;
+        this._sensorSettleId = 0;
         this._sensor = null;
         this._cancellable = new Gio.Cancellable();
         this._sensorClaimed = false;
@@ -345,6 +347,7 @@ export class ScreenController {
     }
 
     _onSensorOwnerChanged() {
+        this._sensorSettleId = removeSource(this._sensorSettleId);
         this._sensorGeneration++;
         this._claimPending = false;
         this._sensorClaimed = false;
@@ -397,12 +400,14 @@ export class ScreenController {
                 return;
             }
             this._sensorClaimed = true;
+            this._sensorClaimedAt = GLib.get_monotonic_time();
             this._readLux();
             this._onStateChanged();
         });
     }
 
     _releaseSensor() {
+        this._sensorSettleId = removeSource(this._sensorSettleId);
         if (!this._sensorClaimed || !this._sensor)
             return;
         this._sensorClaimed = false;
@@ -421,6 +426,21 @@ export class ScreenController {
         if (!Number.isFinite(rawLevel) || rawLevel < 0 ||
             !['lux', 'vendor'].includes(unit))
             return;
+
+        // The restarted sensor service reports 0 until its first real sample.
+        const remainingUs = this._sensorClaimedAt + SENSOR_SETTLE_US - GLib.get_monotonic_time();
+        if (rawLevel === 0 && remainingUs > 0) {
+            if (!this._sensorSettleId) {
+                this._sensorSettleId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
+                    Math.ceil(remainingUs / 1000), () => {
+                        this._sensorSettleId = 0;
+                        this._readLux();
+                        return GLib.SOURCE_REMOVE;
+                    });
+            }
+            return;
+        }
+        this._sensorSettleId = removeSource(this._sensorSettleId);
 
         if (this._anchorUnit && this._anchorUnit !== unit) {
             this._clearAnchors();
