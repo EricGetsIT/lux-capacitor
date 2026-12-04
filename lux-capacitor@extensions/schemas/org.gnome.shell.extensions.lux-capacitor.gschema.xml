@@ -74,6 +74,35 @@
       <default>true</default>
       <summary>Previous GNOME ambient brightness state</summary>
     </key>
+    <key name="light-source" type="s">
+      <choices>
+        <choice value="auto"/>
+        <choice value="sensor"/>
+        <choice value="sun"/>
+        <choice value="camera"/>
+      </choices>
+      <default>'auto'</default>
+      <summary>Source used to estimate ambient light when a sensor is absent or overridden</summary>
+    </key>
+    <key name="camera-interval-minutes" type="i">
+      <range min="1" max="30"/>
+      <default>5</default>
+      <summary>Minutes between webcam light samples in camera mode</summary>
+    </key>
+    <key name="use-manual-location" type="b">
+      <default>false</default>
+      <summary>Use manual latitude and longitude for sun-based brightness</summary>
+    </key>
+    <key name="manual-latitude" type="d">
+      <range min="-90" max="90"/>
+      <default>0.0</default>
+      <summary>Manual latitude in degrees for sun-based brightness</summary>
+    </key>
+    <key name="manual-longitude" type="d">
+      <range min="-180" max="180"/>
+      <default>0.0</default>
+      <summary>Manual longitude in degrees for sun-based brightness</summary>
+    </key>
   </schema>
   <schema id="org.gnome.shell.extensions.lux-capacitor" path="/org/gnome/shell/extensions/lux-capacitor/"
           extends="org.gnome.shell.extensions.lux-capacitor.keys"/>

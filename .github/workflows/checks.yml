@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        image: ['ubuntu:26.04', 'fedora:44', 'fedora:45', 'debian:13', 'archlinux:latest', 'opensuse/tumbleweed']
+        image: ['ubuntu:24.04', 'ubuntu:26.04', 'fedora:44', 'fedora:45', 'debian:13', 'archlinux:latest', 'opensuse/tumbleweed']
     container: ${{ matrix.image }}
     steps:
       - name: Install test dependencies
@@ -35,7 +35,7 @@ jobs:
         run: |
           source /etc/os-release
           source ./packages.sh
-          "${package_install[@]}" "${common[@]}" "${gnome[@]}" "${kde[@]}"
+          "${package_install[@]}" "${common[@]}" "${gnome[@]}" "${service[@]}"
       - name: Run regression checks
         run: bash tests/run.sh
       - name: Build and verify installer

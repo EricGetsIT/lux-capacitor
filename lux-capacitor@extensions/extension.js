@@ -266,6 +266,8 @@ export default class LuxCapacitorExtension extends Extension {
     _onKeyboardChanged() {
         if (this._destroyed)
             return;
+        if (this._keyboard?.available && !this._keyboardAutoMenuItem)
+            this._scheduleQuickSettingsMenus();
         this._syncKeyboardToggle();
         this._screen.onKeyboardChanged();
     }
@@ -435,7 +437,8 @@ export default class LuxCapacitorExtension extends Extension {
             ?.quickSettingsItems?.[0];
         if (this._screenQuickItem && this._screenQuickItem !== currentScreen)
             this._removeScreenAutoSwitch();
-        if (this._screenAutoMenuItem && this._keyboardAutoMenuItem && this._speakerQuickItem)
+        const wantKeyboard = !!this._keyboard?.available;
+        if (this._screenAutoMenuItem && (!wantKeyboard || this._keyboardAutoMenuItem) && this._speakerQuickItem)
             return;
         this._menuAttempts = 0;
         this._menuSetupId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100,
@@ -455,7 +458,8 @@ export default class LuxCapacitorExtension extends Extension {
                     this._addKeyboardAutoSwitch(keyboard);
 
                 this._menuAttempts++;
-                if ((this._screenAutoMenuItem && this._keyboardAutoMenuItem && this._speakerQuickItem) ||
+                const needKeyboard = !!this._keyboard?.available;
+                if ((this._screenAutoMenuItem && (!needKeyboard || this._keyboardAutoMenuItem) && this._speakerQuickItem) ||
                     this._menuAttempts >= 100) {
                     this._menuSetupId = 0;
                     return GLib.SOURCE_REMOVE;

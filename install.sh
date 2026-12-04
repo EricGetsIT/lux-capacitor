@@ -17,6 +17,7 @@ plasma_version=$(plasmashell --version 2>/dev/null) || plasma_version=
 desktops=
 setups=()
 packages=("${common[@]}")
+install_service=false
 if [[ $gnome_version =~ GNOME\ Shell\ 5[01]([.]|$) ]]; then
     desktops=$gnome_version
     setups+=(setup.sh)
@@ -25,11 +26,33 @@ fi
 if [[ $plasma_version =~ ^plasmashell[[:space:]]+([0-9]+)\.([0-9]+)(\.|$) ]] &&
     (( BASH_REMATCH[1] > 6 || (BASH_REMATCH[1] == 6 && BASH_REMATCH[2] >= 2) )); then
     desktops+="${desktops:+ and }KDE Plasma ${plasma_version#*[[:space:]]}"
-    setups+=(setup-kde.sh)
-    packages+=("${kde[@]}")
+    install_service=true
+fi
+if [[ -n $gnome_version && ! $gnome_version =~ GNOME\ Shell\ 5[01]([.]|$) ]]; then
+    desktops+="${desktops:+ and }$gnome_version (service mode, beta)"
+    install_service=true
 fi
 if [[ -z $desktops ]]; then
-    echo "This bundle needs GNOME Shell 50 or 51, or KDE Plasma 6.2 or newer. Found: ${gnome_version:-no GNOME Shell}, ${plasma_version:-no Plasma}. No changes made."
+    other_desktop=${XDG_CURRENT_DESKTOP:-${DESKTOP_SESSION:-}}
+    if [[ -z $other_desktop ]]; then
+        for dir in "${LUX_SESSIONS_DIR:-/usr/share/xsessions}" "${LUX_WAYLAND_SESSIONS_DIR:-/usr/share/wayland-sessions}"; do
+            if [[ -d $dir ]] && compgen -G "$dir/*.desktop" >/dev/null; then
+                other_desktop='your desktop'
+                break
+            fi
+        done
+    fi
+    if [[ -n $other_desktop ]]; then
+        desktops="$other_desktop (service mode, beta)"
+        install_service=true
+    fi
+fi
+if $install_service; then
+    setups+=(setup-service.sh)
+    packages+=("${service[@]}")
+fi
+if [[ -z $desktops ]]; then
+    echo 'No graphical desktop session was found. No changes made.'
     exit 1
 fi
 command -v sudo >/dev/null || { echo 'Install sudo before running this installer.' >&2; exit 1; }

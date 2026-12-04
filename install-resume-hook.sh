@@ -31,6 +31,9 @@ if command -v restorecon >/dev/null; then restorecon "${files[@]}"; fi
 sh -n "$hook"
 systemctl daemon-reload
 if [[ -n $unit ]]; then systemctl enable lux-capacitor-resume.service; fi
-systemctl restart iio-sensor-proxy.service
-systemctl is-active iio-sensor-proxy.service
-echo 'Installed sensor recovery after sleep and service crashes. The sensor service is active.'
+systemctl restart iio-sensor-proxy.service || true
+if systemctl is-active iio-sensor-proxy.service; then
+    echo 'Installed sensor recovery after sleep and service crashes. The sensor service is active.'
+else
+    echo 'Installed sensor recovery after sleep and service crashes. No active IIO sensor service was found; it will start automatically if hardware is present.'
+fi
