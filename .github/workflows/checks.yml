@@ -6,6 +6,7 @@ jobs:
   software-checks:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         image: ['ubuntu:24.04', 'ubuntu:26.04', 'fedora:44', 'fedora:45', 'debian:13', 'archlinux:latest', 'opensuse/tumbleweed']
     container: ${{ matrix.image }}
