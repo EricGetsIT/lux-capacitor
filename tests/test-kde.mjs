@@ -231,19 +231,20 @@ test('PowerDevil range, hotplug and owner changes retarget the available display
 });
 
 const hasDisplay = ['WAYLAND_DISPLAY', 'DISPLAY', 'BROADWAY_DISPLAY'].some(name => GLib.getenv(name));
-if (hasDisplay && (await import('gi://Gtk?version=4.0')).default.init_check()) {
+const Gtk = hasDisplay && (await import('gi://Gtk?version=4.0')).default;
+if (Gtk && Gtk.init_check()) {
     const {default: Adw} = await import('gi://Adw?version=1');
     const {buildPreferences} = await import('../lux-capacitor@extensions/preferencesPage.js');
     Adw.init();
+    function* widgets(parent) {
+        yield parent;
+        for (let child = parent.get_first_child(); child; child = child.get_next_sibling())
+            yield* widgets(child);
+    }
     test('KDE preferences expose both Auto switches and omit popup and idle controls', () => {
         const settings = Gio.Settings.new('org.gnome.shell.extensions.lux-capacitor');
         const window = new Adw.PreferencesWindow();
         buildPreferences(window, settings, {kde: true});
-        function* widgets(parent) {
-            yield parent;
-            for (let child = parent.get_first_child(); child; child = child.get_next_sibling())
-                yield* widgets(child);
-        }
         const all = [...widgets(window.visible_page)];
         const groups = all.filter(widget => widget instanceof Adw.PreferencesGroup);
         assert(groups[0].title === 'Auto Brightness', 'Auto group must come first');
@@ -264,6 +265,43 @@ if (hasDisplay && (await import('gi://Gtk?version=4.0')).default.init_check()) {
         assert(settings.get_int('keyboard-idle-timeout') === 60, 'reset changed the hidden idle setting');
         window.close();
     });
+
+    const points = [{lux: 500, brightness: 0.8}, {lux: 10, brightness: 0.2}, {lux: 150, brightness: 0.3}];
+    const emptyTitle = 'No learned points yet. Adjust the brightness while Auto is on to add one.';
+    for (const kde of [false, true]) {
+        test(`${kde ? 'KDE' : 'GNOME'} learned points build, refresh and remove individually`, () => {
+            const settings = Gio.Settings.new('org.gnome.shell.extensions.lux-capacitor');
+            settings.set_string('anchors', JSON.stringify(kde ? [] : points));
+            const window = new Adw.PreferencesWindow();
+            buildPreferences(window, settings, {kde});
+            const group = [...widgets(window.visible_page)].find(w =>
+                w instanceof Adw.PreferencesGroup && w.title === 'Learned brightness');
+            const rows = () => [...widgets(group)].filter(w => w instanceof Adw.ActionRow);
+            const titles = () => rows().map(row => row.title).join();
+            assert([...widgets(group)].some(w => w instanceof Gtk.Label && w.has_css_class('dim-label') &&
+                w.label === 'No light sensor found'), 'missing status while waiting for a sensor');
+            assert(titles() === (kde ? emptyTitle : '10 lux,150 lux,500 lux'), 'wrong initial learned points');
+            settings.set_string('anchors', JSON.stringify(points));
+            settings.set_string('anchor-unit', 'vendor');
+            const remove = title => {
+                const row = rows().find(w => w.title === title);
+                const button = [...widgets(row)].find(w => w instanceof Gtk.Button &&
+                    w.icon_name === 'user-trash-symbolic');
+                assert(button.tooltip_text === 'Remove this point', 'missing removal tooltip');
+                button.emit('clicked');
+            };
+            assert(rows()[1].subtitle === '30% brightness', 'wrong learned percentage');
+            remove('150 lux');
+            assert(titles() === '10 lux,500 lux' && settings.get_string('anchor-unit') === 'vendor' &&
+                settings.get_string('anchors') === JSON.stringify(points.slice(0, 2)),
+                'removing the middle row changed other preferences');
+            remove('10 lux');
+            remove('500 lux');
+            assert(titles() === emptyTitle && settings.get_string('anchors') === '[]' &&
+                settings.get_string('anchor-unit') === '', 'last removal did not clear the point and unit');
+            window.close();
+        });
+    }
 } else {
-    print('SKIP: KDE preferences widget check (GTK could not open a display)');
+    print('SKIP: GNOME and KDE preferences widget checks (GTK could not open a display)');
 }

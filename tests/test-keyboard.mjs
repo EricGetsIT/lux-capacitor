@@ -458,14 +458,141 @@ function waitForAnchorSave(screen) {
         GLib.MainContext.default().iteration(true);
 }
 
-test('Screen ignores small light fluctuations but follows real changes', () => {
+function withLuxClock(run) {
+    const clock = GLib.get_monotonic_time;
+    let now = clock();
+    GLib.get_monotonic_time = () => now;
+    const context = GLib.MainContext.default();
+    try {
+        run((screen, ms) => {
+            for (let elapsed = 0; elapsed < ms; elapsed += 250) {
+                now += Math.min(ms - elapsed, 250) * 1000;
+                if (screen._luxTimerId) {
+                    context.find_source_by_id(screen._luxTimerId).set_ready_time(0);
+                    context.iteration(false);
+                }
+            }
+        });
+    } finally {
+        GLib.get_monotonic_time = clock;
+    }
+}
+
+test('Screen ignores small light fluctuations but follows real changes', () => withLuxClock(advance => {
     const {screen, targets, sense} = screenFixture();
     for (const lux of [40, 42, 44, 46])
         sense(lux);
-    assert(targets.length === 1, 'sensor noise re-targeted the screen');
+    assert(targets.length === 1 && !screen._luxTimerId, 'sensor noise re-targeted the screen');
     sense(60);
-    assert(targets.length === 2, 'a real light change was ignored');
+    advance(screen, 750);
+    assert(targets.length === 1, 'a single reading bypassed the wait');
+    advance(screen, 750);
+    assert(targets.length === 2 && !screen._luxTimerId, 'a real light change was ignored');
     screen.stop();
+}));
+
+test('A passing shadow only reaches the keyboard and the raw lux display', () => withLuxClock(advance => {
+    const {screen, targets, sense} = screenFixture();
+    const keyboard = [];
+    screen._keyboard = {onSensorLevel: lux => keyboard.push(lux)};
+    sense(200);
+    advance(screen, 10000);
+    sense(0);
+    const timer = screen._luxTimerId;
+    sense(0);
+    assert(timer && screen._luxTimerId === timer && screen._lux === 0, 'lost raw lux or duplicated a timer');
+    screen.retarget();
+    assert(screen._targetLux === 200 && targets.at(-1) === targets[0], 'display refresh used the raw shadow');
+    const count = targets.length;
+    advance(screen, 1000);
+    sense(200);
+    advance(screen, 10000);
+    assert(targets.length === count && !screen._luxTimerId && keyboard.join() === '200,0,0,200',
+        'shadow moved the screen or filtered the keyboard');
+    screen.stop();
+}));
+
+test('Light coming back stops a dimming fade where it is, then brightens after the wait', () => withLuxClock(advance => {
+    const {screen, targets, sense} = screenFixture();
+    sense(200);
+    advance(screen, 10000);
+    sense(2);
+    advance(screen, 3500);
+    const dimTarget = targets.at(-1);
+    assert(targets.length === 2 && dimTarget < targets[0], 'a lasting dark did not dim');
+    screen._lastTick = GLib.get_monotonic_time() - 100_000;
+    screen._tick();
+    const level = screen._level;
+    assert(screen._timerId && level < 0.5 && level > dimTarget, 'fade did not start');
+    sense(200);
+    assert(!screen._timerId && screen._target === level, 'the fade kept dimming in bright light');
+    advance(screen, 1500);
+    assert(targets.at(-1) === targets[0], 'brightening did not follow the wait');
+    screen.stop();
+}));
+
+test('A slider change learns the fast mean and stops the screen fade', () => withLuxClock(advance => {
+    const {screen, sense, drag} = screenFixture();
+    sense(255);
+    advance(screen, 10000);
+    sense(15);
+    advance(screen, 500);
+    screen._lastTick = GLib.get_monotonic_time() - 100_000;
+    screen._tick();
+    assert(screen._velocity > 0, 'fade did not start');
+    drag(0.65);
+    assert(screen._lux === 15 && Math.abs(screen._anchors[0].lux - 63) < 1e-9 &&
+        screen._anchors[0].brightness === 0.65, 'slider learned the raw shadow');
+    assert(!screen._timerId && !screen._velocity &&
+        screen._holdUntil === GLib.get_monotonic_time() + 1_500_000, 'manual hold did not stop the fade');
+    advance(screen, 1500);
+    assert(screen._backend.value === 0.65, 'manual brightness moved during the hold');
+    screen.stop();
+}));
+
+test('Sensor resets discard the pending lux timer, old samples and fade velocity', () => {
+    for (const reset of ['stop', 'owner', 'release', 'lid', 'unit', 'auto']) {
+        const {screen, settings, sense} = screenFixture();
+        screen._keyboard = {autoEnabled: true, onSensorLevel() {}, setLidClosed() {}};
+        screen._sensor.get_name_owner = () => null;
+        sense(60);
+        sense(800);
+        const timer = screen._luxTimerId;
+        const fade = screen._timerId;
+        screen._lastTick = GLib.get_monotonic_time() - 100_000;
+        screen._tick();
+        assert(timer && fade && screen._velocity !== 0, 'fixture did not start a fade and a pending lux change');
+        if (reset === 'stop')
+            screen.stop();
+        if (reset === 'owner')
+            screen._onSensorOwnerChanged();
+        if (reset === 'release')
+            screen._releaseSensor();
+        if (reset === 'lid') {
+            screen._lidClosed = true;
+            screen._onLidChanged();
+        }
+        if (reset === 'unit') {
+            screen._sensor.LightLevelUnit = 'vendor';
+            sense(2);
+        }
+        if (reset === 'auto') {
+            settings.set_boolean('enabled', false);
+            sense(2);
+            assert(!screen._luxFilter.samples.length, 'disabled screen accumulated history');
+            settings.set_boolean('enabled', true);
+        }
+        const context = GLib.MainContext.default();
+        assert(!context.find_source_by_id(timer) && !context.find_source_by_id(fade) && !screen._velocity,
+            `${reset} retained a timer or velocity`);
+        if (reset === 'unit' || reset === 'auto') {
+            assert(screen._luxFilter.samples.length === 1 && screen._targetLux === (reset === 'unit' ? 32 : 2),
+                `${reset} did not seed a fresh target`);
+        } else {
+            assert(!screen._luxFilter.samples.length && screen._targetLux === null, `${reset} kept history`);
+        }
+        screen.stop();
+    }
 });
 
 test('A plain screen backend receives fade steps and learns a user change', () => {
@@ -533,7 +660,7 @@ test('Disabling (on logout) writes a pending screen preference', () => {
     assert(JSON.parse(values.anchors)[0]?.brightness === 0.7, 'pending preference was lost on lock');
 });
 
-test('Locking hides the Auto switches but keeps brightness control running', () => {
+test('Locking hides the Auto switches but keeps brightness control running', () => withLuxClock(advance => {
     const {e, targets, sense} = gnomeScreenFixture();
     let destroyed = 0;
     const keyboardTile = {};
@@ -553,6 +680,7 @@ test('Locking hides the Auto switches but keeps brightness control running', () 
     assert(e._keyboardQuickItem === keyboardTile, 'the keyboard tile lost its handlers on the lock screen');
     sense(5);
     sense(500);
+    advance(e._screen, 2250);
     assert(targets.length === 2 && targets[1] > targets[0], 'brightness stopped following the light while locked');
     e._scheduleQuickSettingsMenus();
     assert(!e._menuSetupId, 'a menu retry re-added the switches while locked');
@@ -562,7 +690,7 @@ test('Locking hides the Auto switches but keeps brightness control running', () 
     e._onSessionModeChanged();
     assert(scheduled === 1, 'the switches were not restored after unlocking');
     e._screen.stop();
-});
+}));
 
 test('A closed lid turns keyboard Auto light off and ignores the darkness under it', () => {
     const {c, settings, writes} = fixture(true, 30);
@@ -836,9 +964,9 @@ test('A small or slow screen fade reaches its target instead of stalling', () =>
         Object.assign(screen, {_speed: speed, _target: to, _level: null, _holdUntil: 0, _timerId: 1});
         let ticks = 0;
         let running = true;
-        // Simulate 100 ms ticks for up to a minute.
-        while (running && ticks < 600) {
-            screen._lastTick = GLib.get_monotonic_time() - 100_000;
+        // Bound the simulated fade to one minute.
+        while (running && ticks * 33 < 60_000) {
+            screen._lastTick = GLib.get_monotonic_time() - 33_000;
             running = screen._tick() === GLib.SOURCE_CONTINUE;
             ticks++;
         }
@@ -852,9 +980,27 @@ test('A small or slow screen fade reaches its target instead of stalling', () =>
     screen._lastTick = GLib.get_monotonic_time() - 100_000;
     screen._tick();
     scale.value = 0.4;
-    screen._lastTick = GLib.get_monotonic_time() - 100_000;
-    screen._tick();
+    for (let i = 0; i < 30 && scale.value === 0.4; i++) {
+        screen._lastTick = GLib.get_monotonic_time() - 33_000;
+        screen._tick();
+    }
     assert(scale.value < 0.4 && scale.value > 0.39, 'the fade ignored a slider value changed from outside');
+});
+
+test('Mid-fade retargets keep position and velocity across a reversal', () => {
+    const {screen, sense} = screenFixture();
+    sense(1000);
+    screen._lastTick = GLib.get_monotonic_time() - 300_000;
+    screen._tick();
+    const {_level: level, _velocity: velocity, _timerId: timer} = screen;
+    screen._setTarget(0.25);
+    assert(screen._level === level && screen._velocity === velocity && screen._timerId === timer,
+        'retarget restarted the fade');
+    screen._lastTick = GLib.get_monotonic_time() - 33_000;
+    screen._tick();
+    assert(screen._level > level && screen._velocity > 0 && screen._velocity < velocity,
+        'reversal jumped or discarded the incoming velocity');
+    screen.stop();
 });
 
 test('A missing keyboard backlight stops polling instead of failing on every poll', () => {
