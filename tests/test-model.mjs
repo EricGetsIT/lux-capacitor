@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import {curve, preferredBrightness, upsertPreference, advanceBrightness, MAX_PREFERENCES,
     AmbientLightFilter, BRIGHTNESS_EPSILON, brightnessToLightness, lightnessToBrightness,
-    screenFadeRate, advanceScreenBrightness,
+    screenFadeRate, advanceScreenBrightness, BRIGHTEN_DELAY_US, DIM_DELAY_US,
     normalizeLightReading, normalizePreferences, parseAnchors, removePreference,
     significantLuxChange, limitedCurve} from '../lux-capacitor@extensions/brightnessModel.js';
 function assert(ok, message) { if (!ok) throw new Error(message); }
@@ -99,13 +99,13 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
     filter.record(1, 0);
     filter.record(15, second);
     filter.record(255, 2.5 * second);
-    assert(near(filter.fastLux(3 * second), 31), 'Fast mean lost the reading held at the window start');
+    assert(near(filter.fastLux(3 * second), 63), 'Fast mean lost the reading held at the window start');
     filter.record(255, 3 * second);
     assert(filter.samples.length === 3, 'Duplicate reports added weight');
     assert(filter.fastLux(13 * second) === 255 && filter.samples.length === 1,
         'Silent sensor did not retain just the reading still in effect');
 }
-for (const [initial, held, delay] of [[0, 9999, 2], [9999, 0, 5]]) {
+for (const [initial, held, delay] of [[0, 9999, BRIGHTEN_DELAY_US / second], [9999, 0, DIM_DELAY_US / second]]) {
     const filter = new AmbientLightFilter();
     filter.record(initial, -10 * second);
     filter.record(held, 0);
@@ -149,11 +149,22 @@ for (const [initial, held, delay] of [[0, 9999, 2], [9999, 0, 5]]) {
     assert(evaluate(5).retarget === null, 'Interrupted change fired');
     filter.record(99, 5 * second);
     evaluate(7);
-    assert(evaluate(8.75).retarget === null, 'Old wait survived an interruption');
-    filter.record(9999, 8.75 * second);
-    const result = evaluate(9);
-    assert(near(result.retarget, Math.expm1((7 * Math.log(100) + Math.log(10000)) / 8)) && result.pending,
+    assert(evaluate(7.75).retarget === null, 'Old wait survived an interruption');
+    filter.record(9999, 7.75 * second);
+    const result = evaluate(8);
+    assert(near(result.retarget, Math.expm1((3 * Math.log(100) + Math.log(10000)) / 4)) && result.pending,
         'Retarget did not use the fast mean or lost a further pending rise');
+}
+{
+    // Uncovering just before the dim wait ends must not dim with averages that remember the dark.
+    const filter = new AmbientLightFilter();
+    filter.record(200, -10 * second);
+    filter.record(0, 0);
+    for (let t = 0; t <= 8; t += 0.25) {
+        if (t === 2.75)
+            filter.record(200, t * second);
+        assert(filter.evaluate(200, 'normal', t * second).retarget === null, 'Dimmed after the light came back');
+    }
 }
 print('PASS: time-weighted log-lux windows, asymmetric dead bands and continuous waits');
 

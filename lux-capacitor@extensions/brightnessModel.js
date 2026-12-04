@@ -9,12 +9,12 @@ export const BATTERY_DIM_FACTOR = 0.85;
 export const TRANSITION_SPEEDS = Object.freeze({subtle: 2, normal: 1, fast: 0.5});
 
 const RISE_TIME_CONSTANT_SECONDS = 0.65;
-const FALL_TIME_CONSTANT_SECONDS = 2.5;
+const FALL_TIME_CONSTANT_SECONDS = 1.2;
 export const BRIGHTNESS_EPSILON = 0.003;
-export const FAST_WINDOW_US = 2_000_000;
+export const FAST_WINDOW_US = 1_000_000;
 export const SLOW_WINDOW_US = 10_000_000;
-export const BRIGHTEN_DELAY_US = 2_000_000;
-export const DIM_DELAY_US = 5_000_000;
+export const BRIGHTEN_DELAY_US = 1_000_000;
+export const DIM_DELAY_US = 3_000_000;
 export const DIM_DEADBAND_SCALE = 1.5;
 const MERGE_LOG_DISTANCE = Math.log(1.3);
 const PREFERENCE_RADIUS = 1.5;
@@ -319,19 +319,29 @@ export class AmbientLightFilter {
         return mean === last.log ? last.lux : Math.min(Number.MAX_VALUE, Math.expm1(mean));
     }
 
+    _directionOf(delta, sensitivity) {
+        const band = LUX_DEADBANDS[sensitivity] ?? LUX_DEADBANDS.normal;
+        if (delta >= band)
+            return 1;
+        return delta <= -DIM_DEADBAND_SCALE * band ? -1 : 0;
+    }
+
+    /** Which side of the target the newest reading is on: 1 brighter, -1 darker, 0 inside the dead band. */
+    latestDirection(targetLux, sensitivity) {
+        return this._directionOf(this.samples.at(-1).log - logLux(targetLux), sensitivity);
+    }
+
     evaluate(targetLux, sensitivity, now) {
         this._prune(now);
         const fast = this._meanLog(now, FAST_WINDOW_US);
         const slow = this._meanLog(now, SLOW_WINDOW_US);
-        const band = LUX_DEADBANDS[sensitivity] ?? LUX_DEADBANDS.normal;
-        const directionOf = delta => {
-            if (delta >= band)
-                return 1;
-            return delta <= -DIM_DEADBAND_SCALE * band ? -1 : 0;
-        };
+        const directionOf = delta => this._directionOf(delta, sensitivity);
         let target = logLux(targetLux);
         const fastDirection = directionOf(fast - target);
-        const direction = directionOf(slow - target) === fastDirection ? fastDirection : 0;
+        // The newest reading must agree too, so averages that still remember a shadow cannot act after it ends.
+        const agree = directionOf(slow - target) === fastDirection &&
+            this.latestDirection(targetLux, sensitivity) === fastDirection;
+        const direction = agree ? fastDirection : 0;
         if (direction !== this.direction) {
             this.direction = direction;
             this.since = now;

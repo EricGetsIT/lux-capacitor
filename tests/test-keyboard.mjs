@@ -484,9 +484,9 @@ test('Screen ignores small light fluctuations but follows real changes', () => w
         sense(lux);
     assert(targets.length === 1 && !screen._luxTimerId, 'sensor noise re-targeted the screen');
     sense(60);
-    advance(screen, 1750);
+    advance(screen, 750);
     assert(targets.length === 1, 'a single reading bypassed the wait');
-    advance(screen, 500);
+    advance(screen, 750);
     assert(targets.length === 2 && !screen._luxTimerId, 'a real light change was ignored');
     screen.stop();
 }));
@@ -512,6 +512,25 @@ test('A passing shadow only reaches the keyboard and the raw lux display', () =>
     screen.stop();
 }));
 
+test('Light coming back stops a dimming fade where it is, then brightens after the wait', () => withLuxClock(advance => {
+    const {screen, targets, sense} = screenFixture();
+    sense(200);
+    advance(screen, 10000);
+    sense(2);
+    advance(screen, 3500);
+    const dimTarget = targets.at(-1);
+    assert(targets.length === 2 && dimTarget < targets[0], 'a lasting dark did not dim');
+    screen._lastTick = GLib.get_monotonic_time() - 100_000;
+    screen._tick();
+    const level = screen._level;
+    assert(screen._timerId && level < 0.5 && level > dimTarget, 'fade did not start');
+    sense(200);
+    assert(!screen._timerId && screen._target === level, 'the fade kept dimming in bright light');
+    advance(screen, 1500);
+    assert(targets.at(-1) === targets[0], 'brightening did not follow the wait');
+    screen.stop();
+}));
+
 test('A slider change learns the fast mean and stops the screen fade', () => withLuxClock(advance => {
     const {screen, sense, drag} = screenFixture();
     sense(255);
@@ -522,7 +541,7 @@ test('A slider change learns the fast mean and stops the screen fade', () => wit
     screen._tick();
     assert(screen._velocity > 0, 'fade did not start');
     drag(0.65);
-    assert(screen._lux === 15 && Math.abs(screen._anchors[0].lux - 127) < 1e-9 &&
+    assert(screen._lux === 15 && Math.abs(screen._anchors[0].lux - 63) < 1e-9 &&
         screen._anchors[0].brightness === 0.65, 'slider learned the raw shadow');
     assert(!screen._timerId && !screen._velocity &&
         screen._holdUntil === GLib.get_monotonic_time() + 1_500_000, 'manual hold did not stop the fade');

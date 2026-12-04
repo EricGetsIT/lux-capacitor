@@ -493,10 +493,20 @@ export class ScreenController {
 
     _screenReading(lux, now) {
         this._luxFilter.record(lux, now);
-        if (this._targetLux === null)
+        if (this._targetLux === null) {
             this._retarget(lux);
-        else
-            this._evaluateLux(now);
+            return;
+        }
+        // Light going the other way stops a running fade where it is; the waits decide what comes next.
+        if (this._timerId && this._level !== null && this._target !== null) {
+            const fading = Math.sign(this._target - this._level);
+            const light = this._luxFilter.latestDirection(this._targetLux, this._sensitivity);
+            if (light && fading && light !== fading) {
+                this._target = this._level;
+                this._stopTimer();
+            }
+        }
+        this._evaluateLux(now);
     }
 
     _evaluateLux(now) {
