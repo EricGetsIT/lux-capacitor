@@ -31,14 +31,18 @@ I installed this repeatedly on the same Framework laptop while switching between
 - Small light-sensor fluctuations are ignored, so the screen only moves when the light really changes.
 - Learned preferences persist across logins and reboots. Turning screen Auto off resets them to the default curve.
 - Separate screen and keyboard Auto controls.
+- Works across Linux desktops: GNOME Shell 50/51 extension, KDE Plasma 6.2+ (`org.kde.ScreenBrightness`), and a standalone background service (beta) for GNOME 46–49, Cinnamon, Xfce, MATE, Budgie, and other desktops via `systemd-logind` with DRM-connected backlight discovery, a safe non-zero minimum floor, and XDG autostart support.
+- Works on non-Framework laptops too: dynamically discovers `/sys/class/leds/*kbd_backlight`, scales UPower keyboard ranges, adapts GNOME brightness key steps for coarse backlights, and scopes the Framework 99% EC-lock workaround to `chromeos::kbd_backlight`.
+- Works even without a hardware ambient light sensor: **Auto** falls back to solar elevation (using GNOME Night Light coordinates, your system time zone, or manual latitude/longitude), or you can opt into periodic **Webcam (beta)** light sampling with V4L2 exposure/gain reading (automatically skipped while the screen is locked or the lid is closed).
+- Beta installer support for atomic Fedora derivatives (Bazzite, Silverblue, Kinoite) via `rpm-ostree` and `/etc/systemd/system/lux-capacitor-resume.service`.
 - Keeps working on the lock screen, so waking the laptop in a dark room never lights the screen up at full brightness. The Auto switches are hidden until you unlock.
 - Knows when the lid is closed. When the laptop keeps running with the lid shut (for example, docked to an external monitor), it releases the light sensor, which would otherwise read the darkness under the lid, and turns the keyboard light off. While docked, the keyboard slider and tile let you choose the level to apply when you open the lid.
-- A settings window (Extensions app → Lux Capacitor → Settings) with transition speed, light sensitivity, minimum and maximum Auto brightness, slight dimming on battery, a graph of the learned brightness curve with the current light marked, a list of learned points that can be removed one at a time, and a reset button.
+- A settings window (Extensions app → Lux Capacitor → Settings on GNOME 50/51, or **Lux Capacitor** from the app menu on other desktops) with transition speed, light sensitivity, minimum and maximum Auto brightness, slight dimming on battery, a live learned-curve graph with removable learned points, light-source controls, and reset buttons.
 - Keyboard settings: turn the light off after a chosen idle time (only when Auto turned it on), and the light level below which keyboard Auto lights the keyboard. Fn+Space and the keyboard slider still switch to a manual level and turn keyboard Auto off.
 - Fn+Space steps through 0%, 20%, 50%, 75%, and 100%, and turns keyboard Auto off. The laptop's firmware handles Fn+Space itself with its own levels, so its level can flash for a moment (under about 75 ms) before Lux Capacitor sets the step. After 10 seconds without input or a keyboard light change, Lux Capacitor checks the keyboard less often to save power, so the first press after that can flash for up to about 0.3 s.
 - Numeric brightness and volume displays (can be turned off in Settings), with brightness and volume OSD bars updating immediately as the Quick Settings sliders move.
-- Desktop idle dimming preserves keyboard Auto.
-- Resume recovery reinitializes the Framework `i2c-FRMW0005:*` sensor and restarts iio-sensor-proxy. On other hardware the hook only restarts the sensor service.
+- Desktop idle dimming preserves keyboard Auto and is ignored by KDE screen learning.
+- Resume recovery reinitializes the Framework `i2c-FRMW0005:*` sensor and restarts `iio-sensor-proxy`. On other hardware the hook only restarts the sensor service, and installation succeeds even when no IIO sensor is present.
 
 ## Quick Settings controls
 
@@ -61,7 +65,7 @@ On KDE Plasma 6.2+, older GNOME (46–49), Cinnamon, Xfce, MATE, Budgie, and oth
 Open **Lux Capacitor** from the application menu to change settings. It has the same options as on GNOME, plus **Screen** and **Keyboard** Auto switches. Two GNOME-extension-only options are not available in service mode: **Turn off when idle** and **Show percentages**.
 
 <p>
-  <img src="screenshots/settings-kde.png" alt="Lux Capacitor settings app on KDE Plasma with Screen and Keyboard Auto switches above the screen options, the learned brightness graph and the keyboard options" width="420">
+  <img src="screenshots/settings-kde.png" alt="Lux Capacitor settings app in service mode with Screen and Keyboard Auto switches, screen options, live learned brightness graph with removable points, light source options, and keyboard options" width="420">
 </p>
 
 ## Settings
@@ -69,7 +73,7 @@ Open **Lux Capacitor** from the application menu to change settings. It has the 
 On GNOME, open Extensions, then Lux Capacitor → Settings, or run `gnome-extensions prefs lux-capacitor@extensions`. On Plasma, open **Lux Capacitor** from the application menu. This screenshot uses two example adjustments in the graph.
 
 <p>
-  <img src="screenshots/settings-window.png" alt="Lux Capacitor settings window on GNOME with screen options, a learned brightness graph, keyboard options and popup options" width="420">
+  <img src="screenshots/settings-window.png" alt="Lux Capacitor settings window on GNOME with screen options, live learned brightness graph with removable points, light source options, keyboard options and popup options" width="420">
 </p>
 
 ### Screen
