@@ -33,6 +33,15 @@ const DEFAULT_CURVE = [
     [1600, 1],
 ];
 
+/** Convert a SensorProxy reading to lux, or null if it cannot be used. */
+export function normalizeLightReading(level, unit) {
+    if (!Number.isFinite(level) || level < 0 || !['lux', 'vendor'].includes(unit))
+        return null;
+    // Map the vendor's relative 0–100 scale to the curve's 0–1600 lux range.
+    const lux = unit === 'vendor' ? level * 16 : level;
+    return Number.isFinite(lux) ? lux : null;
+}
+
 function validLux(lux) {
     if (typeof lux !== 'number' || !Number.isFinite(lux) || lux < 0)
         throw new RangeError('lux must be a finite, nonnegative number');
@@ -231,6 +240,11 @@ export function parseAnchors(json) {
     } catch {
         return [];
     }
+}
+
+/** Remove one learned lux level, preserving the remaining points' recency order. */
+export function removePreference(anchors, lux) {
+    return anchors.filter(anchor => anchor.lux !== lux);
 }
 
 /** Ignore small sensor fluctuations, as a fraction of the current light. */

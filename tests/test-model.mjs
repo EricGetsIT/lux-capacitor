@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import {curve, preferredBrightness, upsertPreference, advanceBrightness, MAX_PREFERENCES,
-    normalizePreferences, significantLuxChange, limitedCurve} from '../lux-capacitor@extensions/brightnessModel.js';
+    normalizeLightReading, normalizePreferences, parseAnchors, removePreference,
+    significantLuxChange, limitedCurve} from '../lux-capacitor@extensions/brightnessModel.js';
 function assert(ok, message) { if (!ok) throw new Error(message); }
 assert(curve(0) === 0.08 && curve(1600) === 1, 'Default curve endpoints changed');
 let previous = 0;
@@ -21,6 +22,20 @@ for (const lux of [-1, NaN, Infinity]) {
     try { curve(lux); } catch { rejected = true; }
     assert(rejected, 'Invalid light reading was accepted');
 }
+assert(normalizeLightReading(0, 'lux') === 0 && normalizeLightReading(12.5, 'lux') === 12.5 &&
+    normalizeLightReading(2.5, 'vendor') === 40, 'Incorrect sensor unit conversion');
+for (const [level, unit] of [[-1, 'lux'], [NaN, 'lux'], [Infinity, 'vendor'], [8, 'unknown'],
+    [2, undefined], [null, 'lux'], ['2', 'vendor'], [Number.MAX_VALUE, 'vendor']])
+    assert(normalizeLightReading(level, unit) === null, 'Invalid sensor reading was accepted');
+const stored = parseAnchors('[{"lux":500,"brightness":0.8},{"lux":10,"brightness":0.2},{"lux":150,"brightness":0.3}]');
+const remaining = removePreference(stored, 150);
+assert(JSON.stringify(remaining) === JSON.stringify([stored[0], stored[1]]) && stored.length === 3,
+    'Removing a point changed another point or its recency');
+assert(JSON.stringify(parseAnchors(JSON.stringify(remaining))) === JSON.stringify(remaining) &&
+    remaining.every(a => preferredBrightness(a.lux, remaining) === a.brightness),
+    'Remaining points did not survive reloading');
+print('PASS: sensor reading normalization and individual learned point removal');
+
 function largestDip(anchors) {
     let highest = 0;
     let dip = 0;

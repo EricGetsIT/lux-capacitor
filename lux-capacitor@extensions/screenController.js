@@ -5,6 +5,7 @@ import GLib from 'gi://GLib';
 import {
     BATTERY_DIM_FACTOR,
     advanceBrightness,
+    normalizeLightReading,
     parseAnchors,
     preferredBrightness,
     significantLuxChange,
@@ -421,15 +422,14 @@ export class ScreenController {
     _readLux() {
         if (!this._sensorClaimed || !this._sensorDesired())
             return;
-        const rawLevel = this._sensor.LightLevel;
         const unit = this._sensor.LightLevelUnit;
-        if (!Number.isFinite(rawLevel) || rawLevel < 0 ||
-            !['lux', 'vendor'].includes(unit))
+        const lux = normalizeLightReading(this._sensor.LightLevel, unit);
+        if (lux === null)
             return;
 
         // The restarted sensor service reports 0 until its first real sample.
         const remainingUs = this._sensorClaimedAt + SENSOR_SETTLE_US - GLib.get_monotonic_time();
-        if (rawLevel === 0 && remainingUs > 0) {
+        if (lux === 0 && remainingUs > 0) {
             if (!this._sensorSettleId) {
                 this._sensorSettleId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
                     Math.ceil(remainingUs / 1000), () => {
@@ -447,9 +447,6 @@ export class ScreenController {
             this._targetLux = null;
         }
         this._unit = unit;
-        // SensorProxy's vendor unit is a relative 0-100 reading. Map it to
-        // the curve's 0-1600 range.
-        const lux = unit === 'vendor' ? rawLevel * 16 : rawLevel;
         this._lux = lux;
         // Small sensor fluctuations should not keep nudging the screen.
         if (this._autoEnabled && significantLuxChange(this._targetLux, lux, this._sensitivity))
