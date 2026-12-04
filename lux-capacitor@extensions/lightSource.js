@@ -187,16 +187,28 @@ export function probeCameraLux(callback) {
         callback(null);
         return cancellable;
     }
-    // Grab a few frames so auto-exposure settles, then read the last grayscale frame's mean luma.
+    // Grab a few frames so auto-exposure settles, then read the last grayscale frame's mean luma
+    // and (if v4l2-ctl is installed) the auto-exposure duration and gain.
     const script = [
-        'import subprocess, sys',
+        'import json, re, subprocess, sys',
         'cmd = ["gst-launch-1.0", "-q", "v4l2src", "num-buffers=5", "!",',
         '       "videoconvert", "!", "videoscale", "!",',
         '       "video/x-raw,format=GRAY8,width=64,height=48", "!", "fdsink"]',
         'p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)',
         'frame = p.stdout[-3072:]',
         'if p.returncode != 0 or len(frame) < 3072: sys.exit(1)',
-        'print(sum(frame) / len(frame))',
+        'out = {"meanLuma": sum(frame) / len(frame)}',
+        'try:',
+        '    v = subprocess.run(["v4l2-ctl", "-d", "/dev/video0", "--get-ctrl=exposure_time_absolute,gain"],',
+        '                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2)',
+        '    if v.returncode == 0:',
+        '        m_exp = re.search(r"exposure_time_absolute:\\s*(\\d+)", v.stdout)',
+        '        m_gain = re.search(r"gain:\\s*(\\d+)", v.stdout)',
+        '        if m_exp: out["exposureUs"] = int(m_exp.group(1)) * 100',
+        '        if m_gain and int(m_gain.group(1)) > 0: out["gain"] = max(1.0, int(m_gain.group(1)) / 16.0)',
+        'except Exception:',
+        '    pass',
+        'print(json.dumps(out))',
     ].join('\n');
     try {
         const proc = Gio.Subprocess.new(['python3', '-c', script],
@@ -204,9 +216,12 @@ export function probeCameraLux(callback) {
         proc.communicate_utf8_async(null, cancellable, (source, result) => {
             try {
                 const [, stdout] = source.communicate_utf8_finish(result);
-                const luma = Number((stdout ?? '').trim());
-                callback(source.get_successful() && Number.isFinite(luma)
-                    ? estimateCameraLux({meanLuma: luma}) : null);
+                if (!source.get_successful()) {
+                    callback(null);
+                    return;
+                }
+                const data = JSON.parse((stdout ?? '').trim());
+                callback(estimateCameraLux(data));
             } catch {
                 callback(null);
             }

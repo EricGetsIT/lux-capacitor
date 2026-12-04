@@ -208,7 +208,7 @@ function curveGraph(window, settings, track) {
         const pad = 8;
         const width = fullWidth - left - pad;
         const height = fullHeight - 2 * pad;
-        const maxLux = Math.max(GRAPH_MAX_LUX, currentLux ?? 0);
+        const maxLux = Math.max(GRAPH_MAX_LUX, currentLux ?? 0, ...anchors.map(a => a.lux));
         const logMax = Math.log1p(maxLux);
         const toX = lux => Math.log1p(lux) / logMax * width;
         cr.translate(left, pad);

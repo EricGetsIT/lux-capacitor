@@ -36,7 +36,7 @@ I installed this repeatedly on the same Framework laptop while switching between
 - A settings window (Extensions app → Lux Capacitor → Settings) with transition speed, light sensitivity, minimum and maximum Auto brightness, slight dimming on battery, a graph of the learned brightness curve with the current light marked, a list of learned points that can be removed one at a time, and a reset button.
 - Keyboard settings: turn the light off after a chosen idle time (only when Auto turned it on), and the light level below which keyboard Auto lights the keyboard. Fn+Space and the keyboard slider still switch to a manual level and turn keyboard Auto off.
 - Fn+Space steps through 0%, 20%, 50%, 75%, and 100%, and turns keyboard Auto off. The laptop's firmware handles Fn+Space itself with its own levels, so its level can flash for a moment (under about 75 ms) before Lux Capacitor sets the step. After 10 seconds without input or a keyboard light change, Lux Capacitor checks the keyboard less often to save power, so the first press after that can flash for up to about 0.3 s.
-- Numeric brightness and volume displays (can be turned off in Settings), with brightness and volume OSD bars updating immediately as the Quick Settings sliders move; volume keys use steps of 5.
+- Numeric brightness and volume displays (can be turned off in Settings), with brightness and volume OSD bars updating immediately as the Quick Settings sliders move.
 - Desktop idle dimming preserves keyboard Auto.
 - Resume recovery reinitializes the Framework `i2c-FRMW0005:*` sensor and restarts iio-sensor-proxy. On other hardware the hook only restarts the sensor service.
 
@@ -121,7 +121,7 @@ bash Install-Lux-Capacitor.run --check
 bash Install-Lux-Capacitor.run
 ```
 
-The installer detects GNOME Shell 50 or 51 (extension), KDE Plasma 6.2+ (service), and GNOME 46–49 or other graphical desktops (service in generic mode, beta), and sets up Lux Capacitor for each one it finds. It installs dependencies with apt on Ubuntu and Debian, dnf on Fedora, pacman on Arch, or zypper on openSUSE (derivatives such as Linux Mint, Bazzite, or EndeavourOS are recognized), and requests sudo to install the system resume hook and sensor-service restart policy. Log out and back in afterward. Both Auto controls start enabled on a fresh installation. The installer preserves existing brightness settings, and on GNOME 50/51 sets the volume step to 5.
+The installer detects GNOME Shell 50 or 51 (extension), KDE Plasma 6.2+ (service), and GNOME 46–49 or other graphical desktops (service in generic mode, beta), and sets up Lux Capacitor for each one it finds. It installs dependencies with apt on Ubuntu and Debian, dnf on Fedora, pacman on Arch, or zypper on openSUSE (derivatives such as Linux Mint, Bazzite, or EndeavourOS are recognized), and requests sudo to install the system resume hook and sensor-service restart policy. Log out and back in afterward. Both Auto controls start enabled on a fresh installation. The installer preserves existing brightness settings.
 
 The installer has beta support for atomic Fedora derivatives such as Bazzite, Silverblue and Kinoite, where it layers missing packages with `rpm-ostree` and asks you to reboot and run it again.
 

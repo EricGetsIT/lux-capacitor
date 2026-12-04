@@ -142,6 +142,10 @@ export class GenericScreenBackend {
         this._screen = null;
     }
 
+    get locked() {
+        return this._locked;
+    }
+
     get value() {
         if (!this._device || this._brightness === null)
             return null;

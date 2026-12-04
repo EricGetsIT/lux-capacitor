@@ -20,6 +20,7 @@ import {
     sunElevation,
     sunElevationToLux,
 } from '../lux-capacitor@extensions/lightSource.js';
+import {ScreenController} from '../lux-capacitor@extensions/screenController.js';
 
 function assert(condition, message) {
     if (!condition)
@@ -236,4 +237,25 @@ test('lightSource sun elevation, timezone lookup, source resolution, and camera 
     const brightCam = estimateCameraLux({meanLuma: 150, exposureUs: 2000, gain: 1});
     const darkCam = estimateCameraLux({meanLuma: 80, exposureUs: 50_000, gain: 4});
     assert(brightCam > darkCam && darkCam > 0, `camera exposure estimate inverted: ${brightCam} vs ${darkCam}`);
+});
+
+test('ScreenController skips webcam capture while locked and falls back to sun', () => {
+    const settings = {
+        get_boolean: () => true,
+        get_string: k => k === 'light-source' ? 'camera' : (k === 'anchors' ? '[]' : 'normal'),
+        get_int: () => 5,
+        set_string() {},
+        connect: () => 1,
+        disconnect() {},
+    };
+    let sunSamples = 0;
+    const screen = new ScreenController({
+        settings,
+        backend: {value: 0.5, setSilently() {}},
+        isLocked: () => true,
+    });
+    screen._destroyed = false;
+    screen._sampleSun = () => { sunSamples++; };
+    screen._sampleCamera();
+    assert(sunSamples === 1 && !screen._cameraProbeCancel, 'locked screen must skip webcam and fall back to sun');
 });

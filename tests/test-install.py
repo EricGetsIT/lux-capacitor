@@ -234,8 +234,8 @@ earlier = Gio.Settings.new_full(schema_source.lookup('org.gnome.shell.extensions
     assert (target / 'schemas/gschemas.compiled').exists()
     for name in ('extension.js', 'keyboardController.js', 'brightnessModel.js', 'prefs.js', 'metadata.json'):
         assert (target / name).read_bytes() == (source / UUID / name).read_bytes()
-    state = json.loads(settings("print(json.dumps([brightness.get_boolean('enabled'), brightness.get_boolean('keyboard-auto-enabled'), media.get_int('volume-step'), shell.get_strv('enabled-extensions')]))"))
-    assert state[:3] == [True, True, 5] and UUID in state[3], state
+    state = json.loads(settings("print(json.dumps([brightness.get_boolean('enabled'), brightness.get_boolean('keyboard-auto-enabled'), shell.get_strv('enabled-extensions')]))"))
+    assert state[:2] == [True, True] and UUID in state[2], state
     distro = platform.freedesktop_os_release()
     distro_ids = [distro['ID'], *distro.get('ID_LIKE', '').split()]
     managers = {'ubuntu': 'apt-get install', 'debian': 'apt-get install', 'fedora': 'dnf install',

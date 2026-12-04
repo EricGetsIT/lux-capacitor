@@ -66,11 +66,12 @@ function needsWrite(shown, level, step) {
 // backend.value is 0..1, or null while unavailable. The desktop calls
 // onUserChange() for manual changes only.
 export class ScreenController {
-    constructor({settings, backend, keyboard = null, onStateChanged = () => {}}) {
+    constructor({settings, backend, keyboard = null, onStateChanged = () => {}, isLocked = () => false}) {
         this._settings = settings;
         this._backend = backend;
         this._keyboard = keyboard;
         this._onStateChanged = onStateChanged;
+        this._isLocked = isLocked;
         this._destroyed = true;
         this._sensorGeneration = 0;
     }
@@ -307,6 +308,11 @@ export class ScreenController {
     _sampleCamera() {
         if (this._destroyed || this._lidClosed)
             return;
+        // Never activate the webcam while the screen is locked; fall back to sun position.
+        if (this._isLocked()) {
+            this._sampleSun();
+            return;
+        }
         this._cameraProbeCancel?.cancel();
         this._cameraProbeCancel = probeCameraLux(lux => {
             this._cameraProbeCancel = null;

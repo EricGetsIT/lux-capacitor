@@ -85,7 +85,6 @@ for key in keys.list_keys():
         if current.get_user_value(key) is None:
             current.set_value(key, value)
         earlier.reset(key)
-Gio.Settings.new('org.gnome.settings-daemon.plugins.media-keys').set_int('volume-step', 5)
 settings = Gio.Settings.new('org.gnome.shell')
 uuid = sys.argv[1]
 legacy = sys.argv[3:]

@@ -66,7 +66,8 @@ if (Gio.File.new_for_uri(import.meta.url).get_path() === System.programPath) {
     const backend = selectScreenBackend();
     const keyboard = new KeyboardController({settings, backend: 'upower', idleMonitor: null,
         onChanged: () => screen.onKeyboardChanged()});
-    const screen = new ScreenController({settings, backend, keyboard});
+    const screen = new ScreenController({settings, backend, keyboard,
+        isLocked: () => !!backend.locked});
     const loop = new GLib.MainLoop(null, false);
 
     keyboard.enable();
