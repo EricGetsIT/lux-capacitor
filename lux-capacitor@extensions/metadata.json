@@ -11,7 +11,7 @@
     "unlock-dialog"
   ],
   "settings-schema": "org.gnome.shell.extensions.lux-capacitor",
-  "version": 21,
-  "version-name": "0.3.0",
+  "version": 22,
+  "version-name": "0.3.1",
   "url": "https://github.com/EricGetsIT/lux-capacitor"
 }
