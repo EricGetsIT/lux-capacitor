@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import {curve, preferredBrightness, upsertPreference, advanceBrightness, MAX_PREFERENCES,
+    AmbientLightFilter, BRIGHTNESS_EPSILON, brightnessToLightness, lightnessToBrightness,
+    screenFadeRate, advanceScreenBrightness,
     normalizeLightReading, normalizePreferences, parseAnchors, removePreference,
     significantLuxChange, limitedCurve} from '../lux-capacitor@extensions/brightnessModel.js';
 function assert(ok, message) { if (!ok) throw new Error(message); }
@@ -89,4 +91,109 @@ assert(step(undefined) === step('normal'), 'Default speed changed');
 assert(significantLuxChange(100, 110, 'high') && !significantLuxChange(100, 110, 'normal'), 'High sensitivity ignored a change');
 assert(!significantLuxChange(100, 125, 'low') && significantLuxChange(100, 125, 'normal'), 'Low sensitivity reacted to a small change');
 print('PASS: Auto limits, transition speeds, and light sensitivity');
+
+const second = 1_000_000;
+const near = (a, b) => Math.abs(a - b) < 1e-9;
+{
+    const filter = new AmbientLightFilter();
+    filter.record(1, 0);
+    filter.record(15, second);
+    filter.record(255, 2.5 * second);
+    assert(near(filter.fastLux(3 * second), 31), 'Fast mean lost the reading held at the window start');
+    filter.record(255, 3 * second);
+    assert(filter.samples.length === 3, 'Duplicate reports added weight');
+    assert(filter.fastLux(13 * second) === 255 && filter.samples.length === 1,
+        'Silent sensor did not retain just the reading still in effect');
+}
+for (const [initial, held, delay] of [[0, 9999, 2], [9999, 0, 5]]) {
+    const filter = new AmbientLightFilter();
+    filter.record(initial, -10 * second);
+    filter.record(held, 0);
+    const evaluate = seconds => filter.evaluate(initial, 'normal', seconds * second);
+    assert(evaluate(0).pending, 'Held reading did not request evaluation');
+    assert(evaluate(0.1).retarget === null, 'Slow mean was still within its dead band');
+    assert(evaluate(0.25).retarget === null, 'Started a fade at the threshold crossing');
+    assert(evaluate(0.25 + delay - 0.001).retarget === null, 'Retargeted before the full wait');
+    const result = evaluate(0.25 + delay);
+    assert(result.retarget === held && !result.pending, 'Steady change did not finish on time');
+}
+{
+    const filter = new AmbientLightFilter();
+    filter.record(200, -10 * second);
+    filter.record(0, 0);
+    for (let t = 0; t <= 12; t += 0.25) {
+        if (t === 1)
+            filter.record(200, t * second);
+        assert(filter.evaluate(200, 'normal', t * second).retarget === null, 'A one-second shadow dimmed');
+    }
+}
+{
+    const filter = new AmbientLightFilter();
+    const ratio = 1.15 ** 1.25;
+    const rise = 101 * ratio - 1;
+    filter.record(100, -10 * second);
+    filter.record(101 / ratio - 1, 0);
+    const dip = filter.evaluate(100, 'normal', 10 * second);
+    assert(!dip.pending && dip.retarget === null, 'Small dip started dimming');
+    filter.record(rise, 10 * second);
+    assert(filter.evaluate(100, 'normal', 20 * second).retarget === null, 'Skipped brightening wait');
+    assert(filter.evaluate(100, 'normal', 22 * second).retarget === rise, 'Same-sized rise was ignored');
+}
+{
+    const filter = new AmbientLightFilter();
+    filter.record(0, 0);
+    filter.record(99, second);
+    const evaluate = t => filter.evaluate(20, 'normal', t * second);
+    evaluate(4);
+    filter.record(0, 4 * second);
+    assert(evaluate(5).retarget === null, 'Interrupted change fired');
+    filter.record(99, 5 * second);
+    evaluate(7);
+    assert(evaluate(8.75).retarget === null, 'Old wait survived an interruption');
+    filter.record(9999, 8.75 * second);
+    const result = evaluate(9);
+    assert(near(result.retarget, Math.expm1((7 * Math.log(100) + Math.log(10000)) / 8)) && result.pending,
+        'Retarget did not use the fast mean or lost a further pending rise');
+}
+print('PASS: time-weighted log-lux windows, asymmetric dead bands and continuous waits');
+
+for (const value of [0, 0.001, (6 / 29) ** 3, 0.018, 0.18, 0.5, 1])
+    assert(near(lightnessToBrightness(brightnessToLightness(value)), value), 'L* round trip changed luminance');
+assert(near(brightnessToLightness((6 / 29) ** 3), 8) && near(brightnessToLightness(1), 100),
+    'CIE L* scale or low-light breakpoint changed');
+
+for (const [from, to] of [[0.2, 0.8], [0.8, 0.2], [0, 1], [1, 0], [0.5, 0.51]]) {
+    for (const speed of ['fast', 'normal', 'subtle']) {
+        const rate = screenFadeRate(from, to, speed);
+        let state = {level: from, velocity: 0};
+        const oldStep = advanceBrightness(from, to, 0.1, speed) - from;
+        let ticks = 0;
+        while (Math.abs(state.level - to) > BRIGHTNESS_EPSILON && ticks < 2000) {
+            const next = advanceScreenBrightness(state.level, to, state.velocity, rate, 0.033);
+            assert(next.level >= Math.min(to, state.level) && next.level <= Math.max(to, state.level),
+                'Fade reversed or overshot');
+            if (ticks === 0)
+                assert(Math.abs((next.level - from) / oldStep) < 0.1, 'First step kicked');
+            state = next;
+            ticks++;
+        }
+        let old = from;
+        let oldTicks = 0;
+        while (Math.abs(old - to) > BRIGHTNESS_EPSILON) {
+            old = advanceBrightness(old, to, 0.1, speed);
+            oldTicks++;
+        }
+        assert(Math.abs(ticks * 0.033 / (oldTicks * 0.1) - 1) <= 0.2,
+            `Settle time changed for ${speed} ${from} -> ${to}`);
+    }
+}
+{
+    const moving = advanceScreenBrightness(0.2, 0.8, 0, screenFadeRate(0.2, 0.8, 'normal'), 0.5);
+    const closer = moving.level + 0.005;
+    const rate = screenFadeRate(moving.level, closer, 'normal');
+    const next = advanceScreenBrightness(moving.level, closer, moving.velocity, rate, 0.033);
+    assert(next.level > moving.level && next.level < closer && next.velocity > 0,
+        'Moving fade overshot a nearer target');
+}
+print('PASS: perceptual fades start gently, approach monotonically, and preserve settling times');
 

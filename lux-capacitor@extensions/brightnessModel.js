@@ -10,6 +10,12 @@ export const TRANSITION_SPEEDS = Object.freeze({subtle: 2, normal: 1, fast: 0.5}
 
 const RISE_TIME_CONSTANT_SECONDS = 0.65;
 const FALL_TIME_CONSTANT_SECONDS = 2.5;
+export const BRIGHTNESS_EPSILON = 0.003;
+export const FAST_WINDOW_US = 2_000_000;
+export const SLOW_WINDOW_US = 10_000_000;
+export const BRIGHTEN_DELAY_US = 2_000_000;
+export const DIM_DELAY_US = 5_000_000;
+export const DIM_DEADBAND_SCALE = 1.5;
 const MERGE_LOG_DISTANCE = Math.log(1.3);
 const PREFERENCE_RADIUS = 1.5;
 // Preferences closer than this (about 20x lux) must agree on direction.
@@ -255,6 +261,100 @@ export function significantLuxChange(previousLux, lux, sensitivity = 'normal') {
     return Math.abs(logLux(lux) - logLux(previousLux)) >= deadband;
 }
 
+export class AmbientLightFilter {
+    constructor() {
+        this.samples = [];
+        this.restartWait();
+    }
+
+    restartWait() {
+        this.direction = 0;
+        this.since = 0;
+    }
+
+    _prune(now) {
+        // The last reading before the window still owns its first interval.
+        let first = 0;
+        while (first + 1 < this.samples.length && this.samples[first + 1].time <= now - SLOW_WINDOW_US)
+            first++;
+        if (first)
+            this.samples.splice(0, first);
+    }
+
+    record(lux, now) {
+        this._prune(now);
+        const last = this.samples.at(-1);
+        if (last?.lux === lux)
+            return;
+        const sample = {time: now, lux, log: logLux(lux)};
+        if (last?.time === now)
+            this.samples[this.samples.length - 1] = sample;
+        else
+            this.samples.push(sample);
+    }
+
+    _meanLog(now, window) {
+        const start = Math.max(now - window, this.samples[0].time);
+        const latest = this.samples.at(-1);
+        if (latest.time <= start)
+            return latest.log;
+        let end = now;
+        let sum = 0;
+        for (let i = this.samples.length - 1; end > start; i--) {
+            const sample = this.samples[i];
+            const begin = Math.max(start, sample.time);
+            sum += sample.log * (end - begin);
+            end = begin;
+        }
+        return sum / (now - start);
+    }
+
+    fastLux(now) {
+        this._prune(now);
+        return this._toLux(this._meanLog(now, FAST_WINDOW_US));
+    }
+
+    _toLux(mean) {
+        const last = this.samples.at(-1);
+        return mean === last.log ? last.lux : Math.min(Number.MAX_VALUE, Math.expm1(mean));
+    }
+
+    evaluate(targetLux, sensitivity, now) {
+        this._prune(now);
+        const fast = this._meanLog(now, FAST_WINDOW_US);
+        const slow = this._meanLog(now, SLOW_WINDOW_US);
+        const band = LUX_DEADBANDS[sensitivity] ?? LUX_DEADBANDS.normal;
+        const directionOf = delta => {
+            if (delta >= band)
+                return 1;
+            return delta <= -DIM_DEADBAND_SCALE * band ? -1 : 0;
+        };
+        let target = logLux(targetLux);
+        const fastDirection = directionOf(fast - target);
+        const direction = directionOf(slow - target) === fastDirection ? fastDirection : 0;
+        if (direction !== this.direction) {
+            this.direction = direction;
+            this.since = now;
+        }
+        const delay = direction > 0 ? BRIGHTEN_DELAY_US : DIM_DELAY_US;
+        let retarget = null;
+        if (direction !== 0 && now - this.since >= delay) {
+            retarget = this._toLux(fast);
+            target = fast;
+            this.restartWait();
+        }
+        // A held reading can cross both thresholds without another sensor signal.
+        const latest = this.samples.at(-1).log;
+        const pending = this.direction !== 0 || directionOf(latest - target) !== 0;
+        return {retarget, pending};
+    }
+}
+
+function transitionTime(rising, speed) {
+    return (rising ? RISE_TIME_CONSTANT_SECONDS : FALL_TIME_CONSTANT_SECONDS) *
+        (TRANSITION_SPEEDS[speed] ?? TRANSITION_SPEEDS.normal);
+}
+
 /** First-order response: quick brightening, gentler darkening. */
 export function advanceBrightness(current, target, dtSeconds, speed = 'normal') {
     const from = clampBrightness(validFinite(current, 'current brightness'));
@@ -265,10 +365,62 @@ export function advanceBrightness(current, target, dtSeconds, speed = 'normal') 
     if (dt === 0 || from === to)
         return from;
 
-    const timeConstant = (to > from
-        ? RISE_TIME_CONSTANT_SECONDS
-        : FALL_TIME_CONSTANT_SECONDS) *
-        (TRANSITION_SPEEDS[speed] ?? TRANSITION_SPEEDS.normal);
+    const timeConstant = transitionTime(to > from, speed);
     const fraction = -Math.expm1(-dt / timeConstant);
     return clampBrightness(from + (to - from) * fraction);
+}
+
+const CIE_DELTA = 6 / 29;
+const CIE_SLOPE = 116 / (3 * CIE_DELTA ** 2);
+
+export function brightnessToLightness(value) {
+    return value <= CIE_DELTA ** 3 ? CIE_SLOPE * value : 116 * Math.cbrt(value) - 16;
+}
+
+export function lightnessToBrightness(lightness) {
+    return lightness <= 8 ? lightness / CIE_SLOPE : ((lightness + 16) / 116) ** 3;
+}
+
+export function screenFadeRate(from, target, speed) {
+    const distance = Math.abs(target - from);
+    if (distance <= BRIGHTNESS_EPSILON)
+        return 0;
+    const settleTime = transitionTime(target > from, speed) * Math.log(distance / BRIGHTNESS_EPSILON);
+    const end = brightnessToLightness(target);
+    const near = brightnessToLightness(target + Math.sign(from - target) * BRIGHTNESS_EPSILON);
+    const fraction = Math.abs((near - end) / (brightnessToLightness(from) - end));
+
+    // Match the old settling time at the same visible tolerance, even near black.
+    let low = 0;
+    let high = 16;
+    for (let i = 0; i < 20; i++) {
+        const x = (low + high) / 2;
+        if ((1 + x) * Math.exp(-x) > fraction)
+            low = x;
+        else
+            high = x;
+    }
+    return (low + high) / (2 * settleTime);
+}
+
+export function advanceScreenBrightness(current, target, velocity, rate, dt) {
+    if (dt === 0)
+        return {level: current, velocity};
+    const from = brightnessToLightness(current);
+    const end = brightnessToLightness(target);
+    const distance = end - from;
+    if (!distance || !rate)
+        return {level: target, velocity: 0};
+
+    // A nearer target may need stronger damping to absorb the incoming velocity.
+    const omega = Math.max(rate, velocity / distance);
+    const c = velocity - omega * distance;
+    const decay = Math.exp(-omega * dt);
+    const lightness = end + (c * dt - distance) * decay;
+    const level = clampBrightness(lightnessToBrightness(lightness));
+    if ((level - target) * distance >= 0)
+        return {level: target, velocity: 0};
+    if (level === 0 || level === 1)
+        return {level, velocity: 0};
+    return {level, velocity: (velocity - omega * c * dt) * decay};
 }

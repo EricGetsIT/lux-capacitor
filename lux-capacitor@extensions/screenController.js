@@ -3,15 +3,18 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 import {
+    AmbientLightFilter,
     BATTERY_DIM_FACTOR,
-    advanceBrightness,
+    BRIGHTNESS_EPSILON,
+    advanceScreenBrightness,
     normalizeLightReading,
     parseAnchors,
     preferredBrightness,
-    significantLuxChange,
+    screenFadeRate,
     upsertPreference,
 } from './brightnessModel.js';
 import {removeSource} from './keyboardController.js';
+export {BRIGHTNESS_EPSILON};
 
 const SENSOR_XML = `
 <node>
@@ -37,11 +40,19 @@ const UPowerProxy = Gio.DBusProxy.makeProxyWrapper(UPOWER_XML);
 const SCREEN_OPTION_KEYS = ['transition-speed', 'light-sensitivity',
     'screen-min-brightness', 'screen-max-brightness', 'dim-on-battery'];
 
-const TICK_MS = 100;
+const TICK_MS = 33;
+const LUX_CHECK_MS = 250;
 const MANUAL_HOLD_US = 1_500_000;
 const SENSOR_SETTLE_US = 5_000_000;
-export const BRIGHTNESS_EPSILON = 0.003;
 const SAVE_DELAY_MS = 500;
+
+function needsWrite(shown, level, step) {
+    if (step) {
+        const maxLevel = Math.round(1 / step);
+        return Math.round(level * maxLevel) !== Math.round(shown * maxLevel);
+    }
+    return Math.abs(level - shown) >= BRIGHTNESS_EPSILON;
+}
 
 // backend.value is 0..1, or null while unavailable. The desktop calls
 // onUserChange() for manual changes only.
@@ -69,9 +80,13 @@ export class ScreenController {
         this._autoEnabled = this._settings.get_boolean('enabled');
         this._lux = null;
         this._targetLux = null;
+        this._luxFilter = new AmbientLightFilter();
+        this._luxTimerId = 0;
         this._unit = null;
         this._target = null;
         this._level = null;
+        this._velocity = 0;
+        this._fadeRate = null;
         this._holdUntil = 0;
         this._lastTick = 0;
         this._timerId = 0;
@@ -104,7 +119,6 @@ export class ScreenController {
         if (this._destroyed)
             return;
         this._destroyed = true;
-        this._stopTimer();
         // Disable runs on logout, so write a pending preference now.
         if (this._saveAnchorsId) {
             this._saveAnchorsId = removeSource(this._saveAnchorsId);
@@ -128,31 +142,38 @@ export class ScreenController {
             this._upower = null;
         }
         this._cancellable = null;
-        this._lux = null;
     }
 
     onUserChange() {
-        if (this._destroyed || !this._autoEnabled || this._lux === null)
+        if (this._destroyed || !this._autoEnabled || this._targetLux === null)
             return;
         const value = this._backend.value;
         if (!Number.isFinite(value))
             return;
 
-        // Store the undimmed preference so battery dimming stays a small,
-        // separate adjustment on top of what the user chose.
-        this._anchors = upsertPreference(this._anchors, this._lux,
+        const now = GLib.get_monotonic_time();
+        const lux = this._luxFilter.fastLux(now);
+        // Learn the undimmed level so the preference also applies on AC.
+        this._anchors = upsertPreference(this._anchors, lux,
             Math.min(1, value / this._batteryFactor()));
         this._anchorUnit = this._unit ?? '';
         this._scheduleAnchorSave();
-        this._targetLux = this._lux;
+        this._targetLux = lux;
         this._target = value;
-        this._holdUntil = GLib.get_monotonic_time() + MANUAL_HOLD_US;
+        this._holdUntil = now + MANUAL_HOLD_US;
         this._stopTimer();
+        this._luxFilter.restartWait();
+        this._evaluateLux(now);
     }
 
     retarget() {
-        if (this._autoEnabled && this._lux !== null)
-            this._retarget(this._lux);
+        if (this._autoEnabled && this._targetLux !== null && this._target !== null) {
+            // A replacement display starts at its own hardware level.
+            if (this._level !== null && Math.abs(this._level - this._backend.value) >
+                Math.max(BRIGHTNESS_EPSILON, this._backend.stepSize ?? 0))
+                this._stopTimer();
+            this._setTarget(this._target);
+        }
     }
 
     _onEnabledChanged() {
@@ -163,7 +184,7 @@ export class ScreenController {
 
         // Turning Auto off or on resets learned preferences to the default curve.
         this._clearAnchors();
-        this._targetLux = null;
+        this._resetLuxFilter();
         this._target = null;
         this._holdUntil = 0;
         this._stopTimer();
@@ -255,8 +276,16 @@ export class ScreenController {
     }
 
     _retargetNow() {
+        this._resetLuxFilter();
+        this._fadeRate = null;
+        if (this._autoEnabled && this._lux !== null)
+            this._screenReading(this._lux, GLib.get_monotonic_time());
+    }
+
+    _resetLuxFilter() {
+        this._luxTimerId = removeSource(this._luxTimerId);
+        this._luxFilter = new AmbientLightFilter();
         this._targetLux = null;
-        this.retarget();
     }
 
     _batteryFactor() {
@@ -348,13 +377,10 @@ export class ScreenController {
     }
 
     _onSensorOwnerChanged() {
-        this._sensorSettleId = removeSource(this._sensorSettleId);
+        this._resetSensorState();
         this._sensorGeneration++;
         this._claimPending = false;
         this._sensorClaimed = false;
-        this._lux = null;
-        this._targetLux = null;
-        this._stopTimer();
         if (this._sensor?.get_name_owner() && this._sensorDesired())
             this._claimSensor();
         this._onStateChanged();
@@ -408,7 +434,7 @@ export class ScreenController {
     }
 
     _releaseSensor() {
-        this._sensorSettleId = removeSource(this._sensorSettleId);
+        this._resetSensorState();
         if (!this._sensorClaimed || !this._sensor)
             return;
         this._sensorClaimed = false;
@@ -417,6 +443,13 @@ export class ScreenController {
                 console.error(`Lux Capacitor: could not release light sensor: ${error}`);
         });
         this._onStateChanged();
+    }
+
+    _resetSensorState() {
+        this._sensorSettleId = removeSource(this._sensorSettleId);
+        this._resetLuxFilter();
+        this._stopTimer();
+        this._lux = null;
     }
 
     _readLux() {
@@ -428,7 +461,8 @@ export class ScreenController {
             return;
 
         // The restarted sensor service reports 0 until its first real sample.
-        const remainingUs = this._sensorClaimedAt + SENSOR_SETTLE_US - GLib.get_monotonic_time();
+        const now = GLib.get_monotonic_time();
+        const remainingUs = this._sensorClaimedAt + SENSOR_SETTLE_US - now;
         if (lux === 0 && remainingUs > 0) {
             if (!this._sensorSettleId) {
                 this._sensorSettleId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
@@ -442,17 +476,41 @@ export class ScreenController {
         }
         this._sensorSettleId = removeSource(this._sensorSettleId);
 
-        if (this._anchorUnit && this._anchorUnit !== unit) {
+        const anchorsChangedUnit = this._anchorUnit && this._anchorUnit !== unit;
+        if (anchorsChangedUnit)
             this._clearAnchors();
-            this._targetLux = null;
+        if (anchorsChangedUnit || unit !== this._unit) {
+            this._resetLuxFilter();
+            this._stopTimer();
         }
         this._unit = unit;
         this._lux = lux;
-        // Small sensor fluctuations should not keep nudging the screen.
-        if (this._autoEnabled && significantLuxChange(this._targetLux, lux, this._sensitivity))
-            this._retarget(lux);
+        if (this._autoEnabled)
+            this._screenReading(lux, now);
         this._keyboard?.onSensorLevel(lux);
         this._onStateChanged();
+    }
+
+    _screenReading(lux, now) {
+        this._luxFilter.record(lux, now);
+        if (this._targetLux === null)
+            this._retarget(lux);
+        else
+            this._evaluateLux(now);
+    }
+
+    _evaluateLux(now) {
+        const {retarget, pending} = this._luxFilter.evaluate(this._targetLux, this._sensitivity, now);
+        if (retarget !== null)
+            this._retarget(retarget);
+        if (!pending) {
+            this._luxTimerId = removeSource(this._luxTimerId);
+        } else if (!this._luxTimerId) {
+            this._luxTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LUX_CHECK_MS, () => {
+                this._evaluateLux(GLib.get_monotonic_time());
+                return !!this._luxTimerId;
+            });
+        }
     }
 
     _retarget(lux) {
@@ -464,19 +522,29 @@ export class ScreenController {
     _setTarget(target) {
         if (!this._autoEnabled || !Number.isFinite(target))
             return;
+        if (target !== this._target)
+            this._fadeRate = null;
         this._target = target;
-        if (!this._timerId) {
-            this._level = null;
-            this._lastTick = GLib.get_monotonic_time();
-            this._timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, TICK_MS,
-                () => this._tick());
-        }
+        if (this._timerId)
+            return;
+        const shown = this._backend.value;
+        if (shown === null || !needsWrite(shown, target, this._backend.stepSize))
+            return;
+
+        this._level = null;
+        const now = GLib.get_monotonic_time();
+        this._lastTick = Math.max(now, this._holdUntil);
+        this._timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, TICK_MS, () => this._tick());
+        if (now < this._holdUntil)
+            GLib.MainContext.default().find_source_by_id(this._timerId)
+                .set_ready_time(this._holdUntil + TICK_MS * 1000);
     }
 
     _tick() {
         const shown = this._backend.value;
         if (!this._autoEnabled || shown === null || this._target === null) {
             this._timerId = 0;
+            this._velocity = 0;
             return GLib.SOURCE_REMOVE;
         }
         const now = GLib.get_monotonic_time();
@@ -485,19 +553,20 @@ export class ScreenController {
         if (now < this._holdUntil)
             return GLib.SOURCE_CONTINUE;
 
-        // The backend can skip small writes. Continue from the fade's own
-        // position so it won't repeat the same skipped step forever. Start
-        // again from the displayed level if something else has moved it.
-        // Hardware with discrete levels can also round a fade step back to shown.
-        const tolerance = Math.max(BRIGHTNESS_EPSILON, this._backend.stepSize ?? 0);
-        const current = this._level !== null && Math.abs(this._level - shown) < tolerance
-            ? this._level : shown;
-        let next = advanceBrightness(current, this._target, dt, this._speed);
-        const done = Math.abs(next - this._target) <= BRIGHTNESS_EPSILON;
-        if (done)
-            next = this._target;
-        this._level = next;
-        this._backend.setSilently(next);
+        // PowerDevil acknowledges discrete writes asynchronously and signals user changes separately.
+        const step = this._backend.stepSize;
+        if (this._level === null || (!step && Math.abs(this._level - shown) >= BRIGHTNESS_EPSILON)) {
+            this._level = shown;
+            this._velocity = 0;
+            this._fadeRate = null;
+        }
+        this._fadeRate ??= screenFadeRate(this._level, this._target, this._speed);
+        const next = advanceScreenBrightness(this._level, this._target, this._velocity, this._fadeRate, dt);
+        const done = Math.abs(next.level - this._target) <= BRIGHTNESS_EPSILON;
+        this._level = done ? this._target : next.level;
+        this._velocity = done ? 0 : next.velocity;
+        if (needsWrite(shown, this._level, step))
+            this._backend.setSilently(this._level);
         if (done) {
             this._timerId = 0;
             return GLib.SOURCE_REMOVE;
@@ -507,5 +576,8 @@ export class ScreenController {
 
     _stopTimer() {
         this._timerId = removeSource(this._timerId);
+        this._velocity = 0;
+        this._fadeRate = null;
+        this._level = null;
     }
 }
