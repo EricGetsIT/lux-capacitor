@@ -69,7 +69,8 @@ export default class LuxCapacitorExtension extends Extension {
             backend: this._createScreenBackend(),
             keyboard: this._keyboard,
             onStateChanged: () => this._syncToggle(),
-            isLocked: () => Main.sessionMode.isLocked,
+            getLockState: () => typeof Main.sessionMode?.isLocked === 'boolean'
+                ? Main.sessionMode.isLocked : null,
         });
         this._userUpdateId = this._manager.connect('user-update', () => {
             if (!this._applying)
@@ -434,6 +435,7 @@ export default class LuxCapacitorExtension extends Extension {
     }
 
     _onSessionModeChanged() {
+        this._screen?.onLockStateChanged();
         if (Main.sessionMode.isLocked) {
             // Nobody should change Auto settings on a locked laptop.
             this._menuSetupId = removeSource(this._menuSetupId);

@@ -134,8 +134,9 @@ export class GenericScreenBackend {
         this._brightness = null;
         this._session = null;
         this._sessionPropId = 0;
+        this._sessionOwnerId = 0;
         this._idle = false;
-        this._locked = false;
+        this._locked = null;
         this._pollId = 0;
         this._learnId = 0;
         this._ownWrites = [];
@@ -191,6 +192,14 @@ export class GenericScreenBackend {
                 if (this._idle || this._locked)
                     this._cancelLearn();
             });
+            if (typeof this._session.get_name_owner === 'function') {
+                this._sessionOwnerId = this._session.connect('notify::g-name-owner', () => {
+                    if (!this._session?.get_name_owner()) {
+                        this._locked = null;
+                        this._cancelLearn();
+                    }
+                });
+            }
         } catch (error) {
             console.warn(`Lux Capacitor: logind session unavailable: ${error}`);
         }
@@ -255,8 +264,12 @@ export class GenericScreenBackend {
         }
         if (this._session && this._sessionPropId)
             this._session.disconnect(this._sessionPropId);
+        if (this._session && this._sessionOwnerId)
+            this._session.disconnect(this._sessionOwnerId);
         this._sessionPropId = 0;
+        this._sessionOwnerId = 0;
         this._session = null;
+        this._locked = null;
         this._device = null;
         this._brightness = null;
         this._ownWrites = [];

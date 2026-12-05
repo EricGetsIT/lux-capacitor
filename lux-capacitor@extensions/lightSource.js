@@ -177,57 +177,197 @@ export function estimateCameraLux({meanLuma, exposureUs = null, gain = 1}) {
     return Math.round(Math.pow(norm, 2.2) * 800 * 10) / 10;
 }
 
+const DEFAULT_CAPTURE_COMMAND = [
+    'gst-launch-1.0', '-q', 'v4l2src', 'num-buffers=5', '!',
+    'videoconvert', '!', 'videoscale', '!',
+    'video/x-raw,format=GRAY8,width=64,height=48', '!', 'fdsink',
+];
+
+const CAMERA_HELPER_SCRIPT = `
+import json, os, re, signal, subprocess, sys
+
+cfg = json.loads(sys.argv[1])
+current = None
+
+def stop_child(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=0.2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+def on_signal(_signum, _frame):
+    stop_child(current)
+    sys.exit(143)
+
+signal.signal(signal.SIGTERM, on_signal)
+signal.signal(signal.SIGINT, on_signal)
+
+current = subprocess.Popen(
+    cfg["captureCommand"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+try:
+    stdout, _ = current.communicate(timeout=8)
+    rc = current.returncode
+finally:
+    stop_child(current)
+    current = None
+
+frame = stdout[-3072:] if stdout else b""
+if rc != 0 or len(frame) < 3072:
+    sys.exit(1)
+
+out = {"meanLuma": sum(frame) / len(frame)}
+v4l2_cmd = cfg.get("v4l2Command")
+if v4l2_cmd:
+    try:
+        current = subprocess.Popen(
+            v4l2_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            v_out, _ = current.communicate(timeout=2)
+            v_rc = current.returncode
+        finally:
+            stop_child(current)
+            current = None
+        if v_rc == 0 and v_out:
+            text = v_out.decode("utf-8", "replace")
+            m_exp = re.search(r"exposure_time_absolute:\\s*(\\d+)", text)
+            m_gain = re.search(r"gain:\\s*(\\d+)", text)
+            if m_exp:
+                out["exposureUs"] = int(m_exp.group(1)) * 100
+            if m_gain and int(m_gain.group(1)) > 0:
+                out["gain"] = max(1.0, int(m_gain.group(1)) / 16.0)
+    except Exception:
+        pass
+
+print(json.dumps(out))
+`.trim();
+
 /**
- * Sample ambient light via a short-lived subprocess using GStreamer (never inside GNOME Shell).
- * Calls callback(lux | null) when finished; returns a Gio.Cancellable to abort early.
+ * Sample ambient light via a short-lived subprocess (never inside GNOME Shell).
+ * Calls callback(lux | null) when finished; returns a handle with cancel() that
+ * asynchronously terminates and reaps both the helper and its capture child.
  */
-export function probeCameraLux(callback) {
-    const cancellable = new Gio.Cancellable();
-    if (!GLib.file_test('/dev/video0', GLib.FileTest.EXISTS)) {
+export function probeCameraLux(callback, {
+    devicePath = '/dev/video0',
+    captureCommand = DEFAULT_CAPTURE_COMMAND,
+    v4l2Command = undefined,
+    killGraceMs = 500,
+} = {}) {
+    if (devicePath !== null && !GLib.file_test(devicePath, GLib.FileTest.EXISTS)) {
         callback(null);
-        return cancellable;
+        return {cancel() {}};
     }
-    // Grab a few frames so auto-exposure settles, then read the last grayscale frame's mean luma
-    // and (if v4l2-ctl is installed) the auto-exposure duration and gain.
-    const script = [
-        'import json, re, subprocess, sys',
-        'cmd = ["gst-launch-1.0", "-q", "v4l2src", "num-buffers=5", "!",',
-        '       "videoconvert", "!", "videoscale", "!",',
-        '       "video/x-raw,format=GRAY8,width=64,height=48", "!", "fdsink"]',
-        'p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)',
-        'frame = p.stdout[-3072:]',
-        'if p.returncode != 0 or len(frame) < 3072: sys.exit(1)',
-        'out = {"meanLuma": sum(frame) / len(frame)}',
-        'try:',
-        '    v = subprocess.run(["v4l2-ctl", "-d", "/dev/video0", "--get-ctrl=exposure_time_absolute,gain"],',
-        '                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2)',
-        '    if v.returncode == 0:',
-        '        m_exp = re.search(r"exposure_time_absolute:\\s*(\\d+)", v.stdout)',
-        '        m_gain = re.search(r"gain:\\s*(\\d+)", v.stdout)',
-        '        if m_exp: out["exposureUs"] = int(m_exp.group(1)) * 100',
-        '        if m_gain and int(m_gain.group(1)) > 0: out["gain"] = max(1.0, int(m_gain.group(1)) / 16.0)',
-        'except Exception:',
-        '    pass',
-        'print(json.dumps(out))',
-    ].join('\n');
+    const resolvedV4l2 = v4l2Command !== undefined
+        ? v4l2Command
+        : (devicePath ? ['v4l2-ctl', '-d', devicePath, '--get-ctrl=exposure_time_absolute,gain'] : null);
+    const payload = JSON.stringify({captureCommand, v4l2Command: resolvedV4l2});
+
+    let proc;
     try {
-        const proc = Gio.Subprocess.new(['python3', '-c', script],
+        proc = Gio.Subprocess.new(
+            ['python3', '-c', CAMERA_HELPER_SCRIPT, payload],
             Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
-        proc.communicate_utf8_async(null, cancellable, (source, result) => {
-            try {
-                const [, stdout] = source.communicate_utf8_finish(result);
-                if (!source.get_successful()) {
-                    callback(null);
-                    return;
-                }
-                const data = JSON.parse((stdout ?? '').trim());
-                callback(estimateCameraLux(data));
-            } catch {
-                callback(null);
-            }
-        });
     } catch {
         callback(null);
+        return {cancel() {}};
     }
-    return cancellable;
+
+    const cancellable = new Gio.Cancellable();
+    let cancelled = false;
+    let reaped = false;
+    let waitingReap = false;
+    let killTimerId = 0;
+
+    const clearKillTimer = () => {
+        if (killTimerId) {
+            GLib.source_remove(killTimerId);
+            killTimerId = 0;
+        }
+    };
+
+    const ensureReaped = () => {
+        if (reaped || waitingReap)
+            return;
+        waitingReap = true;
+        proc.wait_async(null, (source, res) => {
+            reaped = true;
+            waitingReap = false;
+            clearKillTimer();
+            try {
+                source.wait_finish(res);
+            } catch {
+                // Already exited.
+            }
+        });
+    };
+
+    proc.communicate_utf8_async(null, cancellable, (source, result) => {
+        let stdout = null;
+        let ok = false;
+        try {
+            [, stdout] = source.communicate_utf8_finish(result);
+            reaped = true;
+            clearKillTimer();
+            ok = source.get_successful();
+        } catch {
+            ensureReaped();
+        }
+        if (cancelled)
+            return;
+        if (!ok) {
+            callback(null);
+            return;
+        }
+        try {
+            const data = JSON.parse((stdout ?? '').trim());
+            callback(estimateCameraLux(data));
+        } catch {
+            callback(null);
+        }
+    });
+
+    return {
+        cancel() {
+            if (cancelled)
+                return;
+            cancelled = true;
+            cancellable.cancel();
+            if (reaped)
+                return;
+            try {
+                proc.send_signal(15); // SIGTERM -> helper stops capture child's process group
+            } catch {
+                // Process already gone.
+            }
+            ensureReaped();
+            if (!reaped && !killTimerId) {
+                killTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, killGraceMs, () => {
+                    killTimerId = 0;
+                    if (!reaped)
+                        proc.force_exit();
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+        },
+    };
 }

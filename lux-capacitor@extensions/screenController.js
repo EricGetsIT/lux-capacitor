@@ -66,14 +66,23 @@ function needsWrite(shown, level, step) {
 // backend.value is 0..1, or null while unavailable. The desktop calls
 // onUserChange() for manual changes only.
 export class ScreenController {
-    constructor({settings, backend, keyboard = null, onStateChanged = () => {}, isLocked = () => false}) {
+    constructor({
+        settings,
+        backend,
+        keyboard = null,
+        onStateChanged = () => {},
+        getLockState = () => null,
+        probeCamera = probeCameraLux,
+    }) {
         this._settings = settings;
         this._backend = backend;
         this._keyboard = keyboard;
         this._onStateChanged = onStateChanged;
-        this._isLocked = isLocked;
+        this._getLockState = getLockState;
+        this._probeCamera = probeCamera;
         this._destroyed = true;
         this._sensorGeneration = 0;
+        this._cameraProbeGeneration = 0;
     }
 
     get autoEnabled() {
@@ -104,7 +113,8 @@ export class ScreenController {
         this._claimRetryId = 0;
         this._sensorSettleId = 0;
         this._fallbackTimerId = 0;
-        this._cameraProbeCancel = null;
+        this._cameraProbe = null;
+        this._cameraSampledWhileEligible = false;
         this._sensor = null;
         this._sensorChecked = false;
         this._cancellable = new Gio.Cancellable();
@@ -114,7 +124,10 @@ export class ScreenController {
         this._lastKeyboardAuto = this._keyboard?.autoEnabled ?? false;
         this._onBattery = false;
         this._lidClosed = false;
+        this._lidState = 'unknown';
         this._upower = null;
+        this._powerChangedId = 0;
+        this._upowerOwnerId = 0;
         this._writingAnchors = false;
         this._readScreenOptions();
 
@@ -155,9 +168,15 @@ export class ScreenController {
             this._settings.disconnect(id);
         this._settingsIds = [];
         if (this._upower) {
-            this._upower.disconnect(this._powerChangedId);
+            if (this._powerChangedId)
+                this._upower.disconnect(this._powerChangedId);
+            if (this._upowerOwnerId)
+                this._upower.disconnect(this._upowerOwnerId);
+            this._powerChangedId = 0;
+            this._upowerOwnerId = 0;
             this._upower = null;
         }
+        this._lidState = 'unknown';
         this._cancellable = null;
     }
 
@@ -225,9 +244,13 @@ export class ScreenController {
         const autoEnabled = this._keyboard?.autoEnabled ?? false;
         const resumedAuto = autoEnabled && !this._lastKeyboardAuto;
         this._lastKeyboardAuto = autoEnabled;
-        this._updateSensorClaim();
+        this._updateLightSource();
         if (resumedAuto && this._sensorClaimed)
             this._readLux();
+    }
+
+    onLockStateChanged() {
+        this._onCameraEligibilityChanged();
     }
 
     _configuredLightSource() {
@@ -244,6 +267,39 @@ export class ScreenController {
         return resolveLightSource(this._configuredLightSource(), hasSensor);
     }
 
+    _cameraEligible() {
+        if (this._destroyed)
+            return false;
+        if (this._configuredLightSource() !== 'camera')
+            return false;
+        if (!this._autoEnabled && !this._keyboard?.autoEnabled)
+            return false;
+        if (this._getLockState() !== false)
+            return false;
+        return this._lidState === 'open' || this._lidState === 'lidless';
+    }
+
+    _onCameraEligibilityChanged() {
+        if (this._destroyed)
+            return;
+        if (this._configuredLightSource() !== 'camera') {
+            this._cancelCameraProbe();
+            this._cameraSampledWhileEligible = false;
+            return;
+        }
+        if (!this._cameraEligible()) {
+            this._cancelCameraProbe();
+            this._cameraSampledWhileEligible = false;
+            if (!this._lidClosed && (this._autoEnabled || !!this._keyboard?.autoEnabled))
+                this._sampleSun();
+            return;
+        }
+        if (!this._cameraSampledWhileEligible && !this._cameraProbe) {
+            this._cameraSampledWhileEligible = true;
+            this._sampleCamera();
+        }
+    }
+
     _sensorDesired() {
         const source = this._configuredLightSource();
         if (source === 'sun' || source === 'camera')
@@ -257,6 +313,8 @@ export class ScreenController {
         this._updateSensorClaim();
         const configured = this._configuredLightSource();
         if (configured === 'auto') {
+            this._cancelCameraProbe();
+            this._cameraSampledWhileEligible = false;
             if (!this._sensorChecked)
                 return;
             // While iio-sensor-proxy is restarting (e.g. after suspend), wait for it instead of flashing sun mode.
@@ -291,10 +349,17 @@ export class ScreenController {
         }
     }
 
+    _cancelCameraProbe() {
+        const probe = this._cameraProbe;
+        this._cameraProbe = null;
+        this._cameraProbeGeneration++;
+        probe?.handle?.cancel?.();
+    }
+
     _stopFallbackSource() {
         this._fallbackTimerId = removeSource(this._fallbackTimerId);
-        this._cameraProbeCancel?.cancel();
-        this._cameraProbeCancel = null;
+        this._cancelCameraProbe();
+        this._cameraSampledWhileEligible = false;
     }
 
     _sampleSun() {
@@ -306,17 +371,23 @@ export class ScreenController {
     }
 
     _sampleCamera() {
-        if (this._destroyed || this._lidClosed)
-            return;
-        // Never activate the webcam while the screen is locked; fall back to sun position.
-        if (this._isLocked()) {
-            this._sampleSun();
+        if (!this._cameraEligible()) {
+            this._cancelCameraProbe();
+            this._cameraSampledWhileEligible = false;
+            if (!this._destroyed && !this._lidClosed && (this._autoEnabled || !!this._keyboard?.autoEnabled))
+                this._sampleSun();
             return;
         }
-        this._cameraProbeCancel?.cancel();
-        this._cameraProbeCancel = probeCameraLux(lux => {
-            this._cameraProbeCancel = null;
-            if (this._destroyed || this._lidClosed)
+        if (this._cameraProbe)
+            return;
+        const probe = {generation: ++this._cameraProbeGeneration, handle: null};
+        this._cameraProbe = probe;
+        this._cameraSampledWhileEligible = true;
+        probe.handle = this._probeCamera(lux => {
+            if (this._cameraProbe !== probe)
+                return;
+            this._cameraProbe = null;
+            if (!this._cameraEligible())
                 return;
             if (lux !== null)
                 this._applyReading(lux, 'lux', GLib.get_monotonic_time());
@@ -413,20 +484,49 @@ export class ScreenController {
                     return;
                 if (error) {
                     console.error(`Lux Capacitor: power status unavailable: ${error}`);
+                    this._lidState = 'unknown';
+                    this._onCameraEligibilityChanged();
                     return;
                 }
                 this._upower = proxy;
                 this._powerChangedId = proxy.connect('g-properties-changed',
                     () => this._onPowerChanged());
+                this._upowerOwnerId = proxy.connect('notify::g-name-owner',
+                    () => this._onUPowerOwnerChanged());
                 this._onPowerChanged();
             }, cancellable);
     }
 
+    _onUPowerOwnerChanged() {
+        if (!this._upower?.get_name_owner()) {
+            this._lidState = 'unknown';
+            this._onCameraEligibilityChanged();
+            return;
+        }
+        this._onPowerChanged();
+    }
+
     _onPowerChanged() {
-        const lidClosed = !!this._upower?.LidIsPresent && !!this._upower?.LidIsClosed;
+        const hasOwner = typeof this._upower?.get_name_owner === 'function'
+            ? !!this._upower.get_name_owner() : !!this._upower;
+        let nextLidState = 'unknown';
+        if (this._upower && hasOwner) {
+            if (!this._upower.LidIsPresent)
+                nextLidState = 'lidless';
+            else if (this._upower.LidIsClosed)
+                nextLidState = 'closed';
+            else
+                nextLidState = 'open';
+        }
+        const lidStateChanged = nextLidState !== this._lidState;
+        this._lidState = nextLidState;
+
+        const lidClosed = nextLidState === 'closed';
         if (lidClosed !== this._lidClosed) {
             this._lidClosed = lidClosed;
             this._onLidChanged();
+        } else if (lidStateChanged) {
+            this._onCameraEligibilityChanged();
         }
         const onBattery = !!this._upower?.OnBattery;
         if (onBattery === this._onBattery)
