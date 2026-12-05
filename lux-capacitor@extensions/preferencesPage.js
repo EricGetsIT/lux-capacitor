@@ -13,8 +13,8 @@ import {
 const SPEEDS = [['subtle', 'Subtle'], ['normal', 'Normal'], ['fast', 'Fast']];
 const SENSITIVITIES = [['low', 'Low'], ['normal', 'Normal'], ['high', 'High']];
 const LIGHT_SOURCES = [
-    ['auto', 'Auto (sensor, then sun)'],
-    ['sensor', 'Ambient light sensor'],
+    ['auto', 'Auto'],
+    ['sensor', 'Light sensor'],
     ['sun', 'Sun position'],
     ['camera', 'Webcam (beta)'],
 ];

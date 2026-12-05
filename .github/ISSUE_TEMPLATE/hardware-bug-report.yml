@@ -1,0 +1,36 @@
+name: Bug or Hardware Compatibility Report
+description: Report a bug or share how Lux Capacitor behaves on your laptop/desktop
+title: "[Bug/Hardware]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue or hardware test result clearly.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Laptop / Hardware model
+      placeholder: e.g. ThinkPad X1 Carbon Gen 11, Framework 13 7840U, Dell XPS 13
+    validations:
+      required: true
+  - type: input
+    id: os_desktop
+    attributes:
+      label: Distribution & Desktop
+      placeholder: e.g. Ubuntu 24.04 LTS (GNOME 46), Linux Mint 22 (Cinnamon), Bazzite (KDE Plasma 6.6)
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Hardware & service diagnostics
+      description: Paste the output of these commands if available.
+      render: shell
+      placeholder: |
+        ls /sys/class/backlight/ /sys/class/leds/
+        gdbus call --system --dest net.hadess.SensorProxy --object-path /net/hadess/SensorProxy --method org.freedesktop.DBus.Properties.Get net.hadess.SensorProxy HasAmbientLight
+        systemctl --user status lux-capacitor --no-pager || gnome-extensions info lux-capacitor@extensions

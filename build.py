@@ -20,9 +20,10 @@ case "${1:-}" in
         echo 'Supports GNOME Shell 50/51 (extension) and KDE Plasma, Cinnamon, Xfce, older GNOME, and other desktops (service).'
         echo 'Run: bash ./Install-Lux-Capacitor.run (normal desktop user, no sudo).'
         echo 'Verify only: bash ./Install-Lux-Capacitor.run --check'
+        echo 'Uninstall: bash ./Install-Lux-Capacitor.run --uninstall'
         echo 'Includes automatic screen and keyboard brightness and the resume hook.'
         exit 0 ;;
-    ''|--check) ;;
+    ''|--check|--uninstall) ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
 esac
 if [[ "${1:-}" != --check ]] && (( EUID == 0 )); then
@@ -47,7 +48,7 @@ if [[ "${1:-}" == --check ]]; then
     echo 'PASS: installer payload and all bundled files verified. No installation performed.'
     exit 0
 fi
-bash "$temporary/Lux-Capacitor/install.sh"
+bash "$temporary/Lux-Capacitor/install.sh" "${1:-}"
 exit 0
 __LUX_CAPACITOR_PAYLOAD__
 '''

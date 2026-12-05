@@ -1,0 +1,33 @@
+name: Build and publish release
+on:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build release artifacts
+        run: |
+          python3 build.py
+          bash dist/Install-Lux-Capacitor.run --check
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" --clobber \
+              dist/Install-Lux-Capacitor.run \
+              dist/lux-capacitor@extensions.shell-extension.zip \
+              dist/SHA256SUMS
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "Lux Capacitor ${GITHUB_REF_NAME}" \
+              --generate-notes \
+              dist/Install-Lux-Capacitor.run \
+              dist/lux-capacitor@extensions.shell-extension.zip \
+              dist/SHA256SUMS
+          fi

@@ -200,8 +200,14 @@ gdbus call --system --dest net.hadess.SensorProxy --object-path /net/hadess/Sens
 
 ## Disable and Remove
 
+The easiest way to uninstall everything (extension, background service, and system resume hook) is:
+
+```sh
+bash Install-Lux-Capacitor.run --uninstall
+```
+
 <details>
-<summary>Disable or uninstall Lux Capacitor</summary>
+<summary>Manual disable / uninstall commands</summary>
 
 **GNOME extension:**
 ```sh

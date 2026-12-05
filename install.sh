@@ -7,6 +7,46 @@ if (( EUID == 0 )); then
     echo 'Open this installer as your normal desktop user, without sudo.' >&2
     exit 1
 fi
+if [[ "${1:-}" == --uninstall ]]; then
+    echo 'LUX CAPACITOR — guided uninstallation'
+    echo 'This will disable and remove the GNOME extension, background service, and system resume hook.'
+    read -r -p 'Continue? [y/N] ' answer
+    [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || exit 0
+    share="${XDG_DATA_HOME:-$HOME/.local/share}"
+    config="${XDG_CONFIG_HOME:-$HOME/.config}"
+    uuid=lux-capacitor@extensions
+    if [[ -d "$share/gnome-shell/extensions/$uuid" ]]; then
+        gnome-extensions disable "$uuid" 2>/dev/null || true
+        rm -rf -- "$share/gnome-shell/extensions/$uuid"
+    fi
+    if [[ -e "$share/lux-capacitor" || -e "$config/systemd/user/lux-capacitor.service" ||
+          -e "$config/autostart/lux-capacitor-autostart.desktop" ||
+          -e "$share/applications/lux-capacitor-settings.desktop" ]]; then
+        systemctl --user disable --now lux-capacitor.service 2>/dev/null || true
+        rm -rf -- "$share/lux-capacitor" \
+            "$config/systemd/user/lux-capacitor.service" \
+            "$config/autostart/lux-capacitor-autostart.desktop" \
+            "$share/applications/lux-capacitor-settings.desktop"
+        systemctl --user daemon-reload 2>/dev/null || true
+    fi
+    if [[ -e /usr/lib/systemd/system-sleep/90-restart-iio-sensor-proxy ||
+          -e /usr/lib/systemd/system/iio-sensor-proxy.service.d/50-lux-capacitor-restart.conf ||
+          -e /etc/systemd/system/lux-capacitor-resume.service ||
+          -e /etc/lux-capacitor ||
+          -e /etc/systemd/system/iio-sensor-proxy.service.d/50-lux-capacitor-restart.conf ]]; then
+        sudo sh -c '
+            systemctl disable lux-capacitor-resume.service 2>/dev/null || true
+            rm -rf -- /usr/lib/systemd/system-sleep/90-restart-iio-sensor-proxy \
+                /usr/lib/systemd/system/iio-sensor-proxy.service.d/50-lux-capacitor-restart.conf \
+                /etc/systemd/system/lux-capacitor-resume.service \
+                /etc/lux-capacitor \
+                /etc/systemd/system/iio-sensor-proxy.service.d/50-lux-capacitor-restart.conf
+            systemctl daemon-reload
+        '
+    fi
+    echo 'Finished removing Lux Capacitor. Log out and back in if you were using the GNOME extension.'
+    exit 0
+fi
 unset ID ID_LIKE
 # Tests can point LUX_OS_RELEASE at a temporary os-release file.
 source "${LUX_OS_RELEASE:-/etc/os-release}"

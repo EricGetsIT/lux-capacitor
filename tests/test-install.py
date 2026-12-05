@@ -53,6 +53,7 @@ case "$1" in
     apt-get|dnf|pacman|zypper) exit 0 ;;
     rpm-ostree) exec "$@" ;;
     bash) case "$2" in */install-resume-hook.sh) exit 0 ;; esac ;;
+    sh) exit 0 ;;
 esac
 echo 'Unexpected privileged command' >&2
 exit 1
@@ -365,4 +366,18 @@ earlier = Gio.Settings.new_full(schema_source.lookup('org.gnome.shell.extensions
         if gnome and kde:
             assert result.stdout.index('Installed extension') < result.stdout.index('Installed the Lux Capacitor background service')
         print(f'PASS: {distro_id} requests the expected {manager} packages and installs the selected desktops')
+
+    # Verify --uninstall removes both GNOME extension and background service files cleanly.
+    uninstall_dir = root / 'fedora'
+    uninstall_res = subprocess.run(
+        ['bash', str(source / 'install.sh'), '--uninstall'],
+        input='y\n', text=True, capture_output=True,
+        env=session_env(uninstall_dir), timeout=30)
+    assert uninstall_res.returncode == 0, uninstall_res.stdout + uninstall_res.stderr
+    assert not (uninstall_dir / 'data/gnome-shell/extensions' / UUID).exists()
+    assert not (uninstall_dir / 'data/lux-capacitor').exists()
+    assert not (uninstall_dir / 'config/systemd/user/lux-capacitor.service').exists()
+    assert not (uninstall_dir / 'config/autostart/lux-capacitor-autostart.desktop').exists()
+    assert not (uninstall_dir / 'data/applications/lux-capacitor-settings.desktop').exists()
+    print('PASS: --uninstall removes extension, background service, autostart, and settings launcher')
     print('NOTE: package installation, the privileged sleep hook and live desktop activation were mocked.')
