@@ -2,7 +2,12 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import {selectScreenBackend} from '../lux-capacitor@extensions/daemon.js';
+import {
+    ServiceLockMonitor,
+    createServiceSession,
+    isTrustedLockerDesktop,
+    selectScreenBackend,
+} from '../lux-capacitor@extensions/daemon.js';
 import {
     GenericScreenBackend,
     fractionForRaw,
@@ -16,6 +21,7 @@ import {KeyboardController, discoverKeyboardBacklight} from '../lux-capacitor@ex
 import {
     estimateCameraLux,
     parseZone1970Coordinates,
+    probeCameraLux,
     resolveLightSource,
     sunElevation,
     sunElevationToLux,
@@ -239,23 +245,868 @@ test('lightSource sun elevation, timezone lookup, source resolution, and camera 
     assert(brightCam > darkCam && darkCam > 0, `camera exposure estimate inverted: ${brightCam} vs ${darkCam}`);
 });
 
-test('ScreenController skips webcam capture while locked and falls back to sun', () => {
-    const settings = {
-        get_boolean: () => true,
-        get_string: k => k === 'light-source' ? 'camera' : (k === 'anchors' ? '[]' : 'normal'),
-        get_int: () => 5,
-        set_string() {},
-        connect: () => 1,
-        disconnect() {},
+function createFakeSettings(initial = {}) {
+    const values = {
+        enabled: true,
+        'keyboard-auto-enabled': false,
+        'light-source': 'camera',
+        'camera-interval-minutes': 5,
+        'use-manual-location': false,
+        'manual-latitude': 0,
+        'manual-longitude': 0,
+        anchors: '[]',
+        'anchor-unit': '',
+        'transition-speed': 'normal',
+        'light-sensitivity': 'normal',
+        'screen-min-brightness': 0,
+        'screen-max-brightness': 100,
+        'dim-on-battery': false,
+        'keyboard-idle-timeout': 0,
+        'keyboard-dark-lux': 10,
+        ...initial,
     };
-    let sunSamples = 0;
-    const screen = new ScreenController({
-        settings,
-        backend: {value: 0.5, setSilently() {}},
-        isLocked: () => true,
+    const handlers = new Map();
+    let nextId = 1;
+    const emit = key => {
+        for (const [id, entry] of [...handlers]) {
+            if (entry.signal === `changed::${key}`)
+                entry.cb();
+        }
+    };
+    return {
+        get_boolean: k => !!values[k],
+        set_boolean(k, v) { values[k] = !!v; emit(k); },
+        get_string: k => values[k] ?? '',
+        set_string(k, v) { values[k] = String(v); emit(k); },
+        get_int: k => values[k] ?? 0,
+        set_int(k, v) { values[k] = v; emit(k); },
+        get_double: k => values[k] ?? 0,
+        set_double(k, v) { values[k] = v; emit(k); },
+        connect(signal, cb) { const id = nextId++; handlers.set(id, {signal, cb}); return id; },
+        disconnect(id) { handlers.delete(id); },
+    };
+}
+
+function createFakeScreenSaver({trustedScreenSaver = true, logindLocked = false, autoConnectLogind = true} = {}) {
+    let owner = ':1.50';
+    let userOwner = ':1.51';
+    let sessionOwner = ':1.52';
+    let currentLogindLocked = logindLocked;
+    let pendingGetActive = [];
+    const handlers = new Map();
+    const userHandlers = new Map();
+    const sessionHandlers = new Map();
+    let nextId = 1;
+    let createCb = null;
+    let createUserCb = null;
+    let createSessionCb = null;
+    const proxy = {
+        get_name_owner: () => owner,
+        connect(sig, cb) { const id = nextId++; handlers.set(id, {sig, cb}); return id; },
+        disconnect(id) { handlers.delete(id); },
+        GetActiveRemote(cb) { pendingGetActive.push(cb); },
+    };
+    const userProxy = {
+        Display: ['1', '/org/freedesktop/login1/session/_1'],
+        get_name_owner: () => userOwner,
+        connect(sig, cb) { const id = nextId++; userHandlers.set(id, {sig, cb}); return id; },
+        disconnect(id) { userHandlers.delete(id); },
+    };
+    const sessionProxy = {
+        get_name_owner: () => sessionOwner,
+        get_cached_property(name) {
+            if (name !== 'LockedHint' || typeof currentLogindLocked !== 'boolean')
+                return null;
+            return new GLib.Variant('b', currentLogindLocked);
+        },
+        connect(sig, cb) { const id = nextId++; sessionHandlers.set(id, {sig, cb}); return id; },
+        disconnect(id) { sessionHandlers.delete(id); },
+    };
+    const emit = (map, target, sig, ...args) => {
+        for (const [, h] of [...map]) {
+            if (h.sig === sig)
+                h.cb(target, ...args);
+        }
+    };
+    const monitor = new ServiceLockMonitor({
+        trustedScreenSaver,
+        createProxy(_cancellable, done) { createCb = done; },
+        createLoginUserProxy(_cancellable, done) {
+            createUserCb = done;
+            if (autoConnectLogind)
+                done(userProxy, null);
+        },
+        createLoginSessionProxy(_path, _cancellable, done) {
+            createSessionCb = done;
+            if (autoConnectLogind)
+                done(sessionProxy, null);
+        },
     });
-    screen._destroyed = false;
-    screen._sampleSun = () => { sunSamples++; };
-    screen._sampleCamera();
-    assert(sunSamples === 1 && !screen._cameraProbeCancel, 'locked screen must skip webcam and fall back to sun');
+    return {
+        monitor,
+        connect(error = null) { createCb?.(error ? null : proxy, error); },
+        connectLogind(error = null) {
+            createUserCb?.(error ? null : userProxy, error);
+            if (!error)
+                createSessionCb?.(sessionProxy, null);
+        },
+        replyActive(active, error = null) {
+            const cb = pendingGetActive.shift();
+            cb?.(error ? null : [active], error);
+        },
+        emitActiveChanged(active) {
+            emit(handlers, proxy, 'g-signal', owner, 'ActiveChanged', new GLib.Variant('(b)', [active]));
+        },
+        setOwner(nextOwner) {
+            owner = nextOwner;
+            emit(handlers, proxy, 'notify::g-name-owner');
+        },
+        setLogindLocked(next) {
+            currentLogindLocked = next;
+            emit(sessionHandlers, sessionProxy, 'g-properties-changed');
+        },
+        setLogindOwner(nextOwner) {
+            sessionOwner = nextOwner;
+            emit(sessionHandlers, sessionProxy, 'notify::g-name-owner');
+        },
+    };
+}
+
+function createFakeUPower({lidPresent = true, lidClosed = false, owner = ':1.60'} = {}) {
+    let currentOwner = owner;
+    let currentLidPresent = lidPresent;
+    let currentLidClosed = lidClosed;
+    const handlers = new Map();
+    let nextId = 1;
+    const proxy = {
+        get LidIsPresent() { return currentLidPresent; },
+        get LidIsClosed() { return currentLidClosed; },
+        OnBattery: false,
+        get_name_owner: () => currentOwner,
+        get_cached_property(name) {
+            if (name === 'LidIsPresent')
+                return typeof currentLidPresent === 'boolean' ? new GLib.Variant('b', currentLidPresent) : null;
+            if (name === 'LidIsClosed')
+                return typeof currentLidClosed === 'boolean' ? new GLib.Variant('b', currentLidClosed) : null;
+            return null;
+        },
+        connect(sig, cb) { const id = nextId++; handlers.set(id, {sig, cb}); return id; },
+        disconnect(id) { handlers.delete(id); },
+    };
+    const emit = sig => {
+        for (const [, h] of [...handlers]) {
+            if (h.sig === sig)
+                h.cb(proxy);
+        }
+    };
+    return {
+        proxy,
+        attach(screen) {
+            screen._upower = proxy;
+            screen._powerChangedId = proxy.connect('g-properties-changed', () => screen._onPowerChanged());
+            screen._upowerOwnerId = proxy.connect('notify::g-name-owner', () => screen._onUPowerOwnerChanged());
+            screen._onPowerChanged();
+        },
+        setLid(present, closed) {
+            currentLidPresent = present;
+            currentLidClosed = closed;
+            emit('g-properties-changed');
+        },
+        setOwner(nextOwner) {
+            currentOwner = nextOwner;
+            emit('notify::g-name-owner');
+        },
+    };
+}
+
+function createFakeKeyboard(autoEnabled = false) {
+    return {
+        autoEnabled,
+        enable() {},
+        disable() {},
+        setLidClosed() {},
+        onSensorLevel() {},
+    };
+}
+
+function createFakeKdeBackend() {
+    const handlers = new Map();
+    const root = {
+        get_name_owner: () => null,
+        connect(sig, cb) { handlers.set(sig, cb); return sig; },
+        disconnect(sig) { handlers.delete(sig); },
+    };
+    return new KdeScreenBackend(root, () => ({}));
+}
+
+function waitUntil(predicate, timeoutMs = 2000) {
+    const deadline = GLib.get_monotonic_time() + timeoutMs * 1000;
+    const ctx = GLib.MainContext.default();
+    while (!predicate() && GLib.get_monotonic_time() < deadline) {
+        ctx.iteration(false);
+        GLib.usleep(10_000);
+    }
+    return predicate();
+}
+
+function isPidAlive(pid) {
+    if (!GLib.file_test(`/proc/${pid}/stat`, GLib.FileTest.EXISTS))
+        return false;
+    try {
+        const [ok, bytes] = GLib.file_get_contents(`/proc/${pid}/stat`);
+        if (!ok)
+            return false;
+        const stat = new TextDecoder().decode(bytes);
+        // Zombie processes have state 'Z' after the closing ')' of comm.
+        const state = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3);
+        return state !== 'Z';
+    } catch {
+        return false;
+    }
+}
+
+test('Service lock wiring blocks camera probes while locked, lid closed, or before initial D-Bus replies (Plasma and empty-backlight generic)', () => {
+    withTempDir(emptyBacklightDir => {
+        for (const mode of ['plasma', 'generic-empty-backlight']) {
+            // 1. Delayed ScreenSaver reply + lid open -> 0 probes until unlocked reply arrives.
+            const settings = createFakeSettings({enabled: true, 'light-source': 'camera'});
+            const ss = createFakeScreenSaver();
+            const upower = createFakeUPower({lidPresent: true, lidClosed: false});
+            let probes = 0;
+            const backend = mode === 'plasma'
+                ? createFakeKdeBackend()
+                : new GenericScreenBackend({sysfsDir: emptyBacklightDir});
+            const session = createServiceSession({
+                settings,
+                backend,
+                keyboard: createFakeKeyboard(false),
+                lockMonitor: ss.monitor,
+                probeCamera: cb => { probes++; return {cancel() {}}; },
+            });
+            session.screen._connectSensor = () => {};
+            session.screen._connectUPower = () => {};
+            session.start();
+            upower.attach(session.screen);
+            assert(probes === 0, `${mode}: probe started before ScreenSaver connected`);
+            ss.connect();
+            assert(probes === 0, `${mode}: probe started before GetActive replied`);
+            ss.replyActive(true); // Already locked
+            assert(probes === 0, `${mode}: probe started while already locked`);
+            session.stop();
+
+            // 2. Unlocked + delayed UPower reply -> 0 probes; then lid closed -> 0 probes.
+            const ss2 = createFakeScreenSaver();
+            let probes2 = 0;
+            const backend2 = mode === 'plasma'
+                ? createFakeKdeBackend()
+                : new GenericScreenBackend({sysfsDir: emptyBacklightDir});
+            const session2 = createServiceSession({
+                settings: createFakeSettings({enabled: true, 'light-source': 'camera'}),
+                backend: backend2,
+                keyboard: createFakeKeyboard(false),
+                lockMonitor: ss2.monitor,
+                probeCamera: () => { probes2++; return {cancel() {}}; },
+            });
+            session2.screen._connectSensor = () => {};
+            session2.screen._connectUPower = () => {};
+            session2.start();
+            ss2.connect();
+            ss2.replyActive(false);
+            assert(probes2 === 0, `${mode}: probe started before UPower lid reply`);
+            createFakeUPower({lidPresent: true, lidClosed: true}).attach(session2.screen);
+            assert(probes2 === 0, `${mode}: probe started with lid closed`);
+            session2.stop();
+
+            // 3. Desktop with no reliable lock signal falls back to solar and never opens camera.
+            const ss3 = createFakeScreenSaver();
+            let probes3 = 0;
+            let sunSamples = 0;
+            const backend3 = mode === 'plasma'
+                ? createFakeKdeBackend()
+                : new GenericScreenBackend({sysfsDir: emptyBacklightDir});
+            const session3 = createServiceSession({
+                settings: createFakeSettings({enabled: true, 'light-source': 'camera'}),
+                backend: backend3,
+                keyboard: createFakeKeyboard(false),
+                lockMonitor: ss3.monitor,
+                probeCamera: () => { probes3++; return {cancel() {}}; },
+            });
+            session3.screen._connectSensor = () => {};
+            session3.screen._connectUPower = () => {};
+            const origSun = session3.screen._sampleSun.bind(session3.screen);
+            session3.screen._sampleSun = () => { sunSamples++; origSun(); };
+            session3.start();
+            ss3.connect(new Error('no screensaver'));
+            createFakeUPower({lidPresent: false, lidClosed: false}).attach(session3.screen);
+            assert(probes3 === 0 && sunSamples > 0, `${mode}: missing lock signal must use solar fallback`);
+            session3.stop();
+        }
+    });
+});
+
+test('Camera mode probes once when unlocked and open or lidless, with either Auto control, and never in auto light-source or when both Auto controls are off', () => {
+    // 1. Unlocked + lid open + screen Auto only -> 1 probe.
+    const ss1 = createFakeScreenSaver();
+    let probes1 = 0;
+    const s1 = createServiceSession({
+        settings: createFakeSettings({enabled: true, 'light-source': 'camera'}),
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(false),
+        lockMonitor: ss1.monitor,
+        probeCamera: () => { probes1++; return {cancel() {}}; },
+    });
+    s1.screen._connectSensor = () => {};
+    s1.screen._connectUPower = () => {};
+    s1.start();
+    ss1.connect();
+    ss1.replyActive(false);
+    createFakeUPower({lidPresent: true, lidClosed: false}).attach(s1.screen);
+    assert(probes1 === 1, `expected 1 probe for screen Auto + open lid, got ${probes1}`);
+    s1.stop();
+
+    // 2. Unlocked + confirmed lidless desktop + keyboard Auto only -> 1 probe.
+    const ss2 = createFakeScreenSaver();
+    let probes2 = 0;
+    const s2 = createServiceSession({
+        settings: createFakeSettings({enabled: false, 'light-source': 'camera'}),
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(true),
+        lockMonitor: ss2.monitor,
+        probeCamera: () => { probes2++; return {cancel() {}}; },
+    });
+    s2.screen._connectSensor = () => {};
+    s2.screen._connectUPower = () => {};
+    s2.start();
+    ss2.connect();
+    ss2.replyActive(false);
+    createFakeUPower({lidPresent: false, lidClosed: false}).attach(s2.screen);
+    assert(probes2 === 1, `expected 1 probe for keyboard Auto + lidless desktop, got ${probes2}`);
+    s2.stop();
+
+    // 3. Both Auto controls off -> 0 probes.
+    const ss3 = createFakeScreenSaver();
+    let probes3 = 0;
+    const s3 = createServiceSession({
+        settings: createFakeSettings({enabled: false, 'light-source': 'camera'}),
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(false),
+        lockMonitor: ss3.monitor,
+        probeCamera: () => { probes3++; return {cancel() {}}; },
+    });
+    s3.screen._connectSensor = () => {};
+    s3.screen._connectUPower = () => {};
+    s3.start();
+    ss3.connect();
+    ss3.replyActive(false);
+    createFakeUPower({lidPresent: true, lidClosed: false}).attach(s3.screen);
+    assert(probes3 === 0, `expected 0 probes with both Auto controls off, got ${probes3}`);
+    s3.stop();
+
+    // 4. light-source='auto' -> 0 camera probes even with no sensor.
+    const ss4 = createFakeScreenSaver();
+    let probes4 = 0;
+    const s4 = createServiceSession({
+        settings: createFakeSettings({enabled: true, 'light-source': 'auto'}),
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(false),
+        lockMonitor: ss4.monitor,
+        probeCamera: () => { probes4++; return {cancel() {}}; },
+    });
+    s4.screen._connectSensor = () => { s4.screen._sensorChecked = true; s4.screen._updateLightSource(); };
+    s4.screen._connectUPower = () => {};
+    s4.start();
+    ss4.connect();
+    ss4.replyActive(false);
+    createFakeUPower({lidPresent: true, lidClosed: false}).attach(s4.screen);
+    assert(probes4 === 0, `expected 0 camera probes in auto light-source mode, got ${probes4}`);
+    s4.stop();
+});
+
+test('Active camera capture child exits promptly on lock, lid close, provider loss, source switch, Auto disable, and shutdown', () => {
+    const transitions = [
+        'lock',
+        'lid-close',
+        'lock-provider-loss',
+        'lid-provider-loss',
+        'switch-away',
+        'disable-screen-auto',
+        'disable-keyboard-auto',
+        'shutdown',
+    ];
+    withTempDir(dir => {
+        for (const kind of transitions) {
+            const pidFile = `${dir}/${kind}.pid`;
+            const settings = createFakeSettings({
+                enabled: kind !== 'disable-keyboard-auto',
+                'light-source': 'camera',
+            });
+            const kb = createFakeKeyboard(kind === 'disable-keyboard-auto');
+            const ss = createFakeScreenSaver();
+            const upower = createFakeUPower({lidPresent: true, lidClosed: false});
+            const session = createServiceSession({
+                settings,
+                backend: createFakeKdeBackend(),
+                keyboard: kb,
+                lockMonitor: ss.monitor,
+                probeCamera: cb => probeCameraLux(cb, {
+                    devicePath: null,
+                    v4l2Command: null,
+                    captureCommand: [
+                        'python3', '-c',
+                        'import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)',
+                        pidFile,
+                    ],
+                }),
+            });
+            session.screen._connectSensor = () => {};
+            session.screen._connectUPower = () => {};
+            session.start();
+            ss.connect();
+            ss.replyActive(false);
+            upower.attach(session.screen);
+
+            assert(waitUntil(() => GLib.file_test(pidFile, GLib.FileTest.EXISTS), 2000),
+                `${kind}: capture child never started`);
+            const [, bytes] = GLib.file_get_contents(pidFile);
+            const childPid = Number(new TextDecoder().decode(bytes).trim());
+            assert(Number.isInteger(childPid) && isPidAlive(childPid),
+                `${kind}: capture child ${childPid} was not running`);
+
+            if (kind === 'lock') {
+                ss.emitActiveChanged(true);
+            } else if (kind === 'lid-close') {
+                upower.setLid(true, true);
+            } else if (kind === 'lock-provider-loss') {
+                ss.setOwner(null);
+            } else if (kind === 'lid-provider-loss') {
+                upower.setOwner(null);
+            } else if (kind === 'switch-away') {
+                settings.set_string('light-source', 'sun');
+            } else if (kind === 'disable-screen-auto') {
+                settings.set_boolean('enabled', false);
+            } else if (kind === 'disable-keyboard-auto') {
+                kb.autoEnabled = false;
+                session.screen.onKeyboardChanged();
+            } else if (kind === 'shutdown') {
+                session.stop();
+            }
+
+            assert(waitUntil(() => !isPidAlive(childPid) && session.screen._cameraProbe === null, 2000),
+                `${kind}: capture child ${childPid} kept running or was not reaped after cancellation`);
+            if (kind !== 'shutdown')
+                session.stop();
+        }
+    });
+});
+
+test('Rapid lock/unlock and disable/re-enable reject late probe completions without overlap or damaging the new probe', () => {
+    const settings = createFakeSettings({enabled: true, 'light-source': 'camera'});
+    const ss = createFakeScreenSaver();
+    const upower = createFakeUPower({lidPresent: true, lidClosed: false});
+    let activeCount = 0;
+    let maxConcurrent = 0;
+    const probes = [];
+    const appliedLux = [];
+    let sunFallbacks = 0;
+
+    const session = createServiceSession({
+        settings,
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(false),
+        lockMonitor: ss.monitor,
+        probeCamera: cb => {
+            activeCount++;
+            maxConcurrent = Math.max(maxConcurrent, activeCount);
+            const record = {cb, cancelled: false};
+            probes.push(record);
+            return {
+                cancel() {
+                    if (!record.cancelled) {
+                        record.cancelled = true;
+                        activeCount--;
+                    }
+                },
+            };
+        },
+    });
+    session.screen._connectSensor = () => {};
+    session.screen._connectUPower = () => {};
+    const origApply = session.screen._applyReading.bind(session.screen);
+    session.screen._applyReading = (lux, unit, now) => {
+        appliedLux.push(lux);
+        origApply(lux, unit, now);
+    };
+    const origSun = session.screen._sampleSun.bind(session.screen);
+    session.screen._sampleSun = () => {
+        sunFallbacks++;
+        origSun();
+    };
+
+    session.start();
+    ss.connect();
+    ss.replyActive(false);
+    upower.attach(session.screen);
+    assert(probes.length === 1 && maxConcurrent === 1, 'initial probe did not start');
+
+    // Rapid lock -> unlock cancels probe 1 and starts probe 2.
+    ss.emitActiveChanged(true);
+    assert(probes[0].cancelled, 'lock did not cancel probe 1');
+    ss.emitActiveChanged(false);
+    assert(probes.length === 2 && maxConcurrent === 1, 'unlock did not start probe 2 cleanly');
+
+    // Late completion from old probe 1 (both valid lux and null fallback) must be ignored.
+    const sunBefore = sunFallbacks;
+    const appliedBefore = appliedLux.length;
+    probes[0].cb(999);
+    probes[0].cb(null);
+    assert(appliedLux.length === appliedBefore, 'stale probe applied lux');
+    assert(sunFallbacks === sunBefore, 'stale probe triggered obsolete fallback');
+    assert(session.screen._cameraProbe !== null, 'stale probe cleared active handle for probe 2');
+
+    // Probe 2 still completes normally.
+    probes[1].cb(120);
+    activeCount--;
+    assert(appliedLux.at(-1) === 120, 'new probe 2 result was damaged by stale completion');
+
+    // Rapid disable -> re-enable starts probe 3, cancels it, starts probe 4, and ignores stale probe 3.
+    session.screen._sampleCamera();
+    assert(probes.length === 3, 'probe 3 did not start');
+    settings.set_boolean('enabled', false);
+    assert(probes[2].cancelled, 'disable did not cancel probe 3');
+    settings.set_boolean('enabled', true);
+    assert(probes.length === 4 && maxConcurrent === 1, 're-enable did not start probe 4 without overlap');
+    probes[2].cb(888);
+    assert(appliedLux.at(-1) === 120 && session.screen._cameraProbe !== null,
+        'stale probe 3 after disable/re-enable leaked lux or cleared probe 4');
+    probes[3].cb(240);
+    activeCount--;
+    assert(appliedLux.at(-1) === 240, 'probe 4 did not complete cleanly');
+
+    // Recovery requires fresh eligible state: locking + closing lid, then unlocking while lid is closed must NOT probe.
+    ss.emitActiveChanged(true);
+    upower.setLid(true, true);
+    ss.emitActiveChanged(false);
+    assert(probes.length === 4, 'unlocking while lid is closed must not start a probe');
+    upower.setLid(true, false);
+    assert(probes.length === 5, 'reopening lid while unlocked should recover probing');
+
+    session.stop();
+});
+
+test('UPower lid checks require explicit booleans, cancel on same-owner property invalidation, and recover on fresh values', () => {
+    const ss = createFakeScreenSaver();
+    const upower = createFakeUPower({lidPresent: null, lidClosed: null});
+    let starts = 0;
+    let cancels = 0;
+    const session = createServiceSession({
+        settings: createFakeSettings({enabled: true, 'light-source': 'camera'}),
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(false),
+        lockMonitor: ss.monitor,
+        probeCamera: () => {
+            starts++;
+            return {cancel() { cancels++; }};
+        },
+    });
+    session.screen._connectSensor = () => {};
+    session.screen._connectUPower = () => {};
+    session.start();
+    ss.connect();
+    ss.replyActive(false);
+
+    // Uncached LidIsPresent with a live owner must NOT be treated as lidless.
+    upower.attach(session.screen);
+    assert(starts === 0, 'uncached LidIsPresent must not permit capture');
+
+    // Present lid with uncached LidIsClosed must NOT be treated as open.
+    upower.setLid(true, null);
+    assert(starts === 0, 'uncached LidIsClosed with present lid must not permit capture');
+
+    // Explicit LidIsPresent=true and LidIsClosed=false permits capture.
+    upower.setLid(true, false);
+    assert(starts === 1 && cancels === 0, 'explicit open lid should start 1 probe');
+
+    // Invalidating LidIsClosed while bus owner stays the same must cancel immediately.
+    upower.setLid(true, null);
+    assert(cancels === 1, 'same-owner LidIsClosed invalidation did not cancel active probe');
+
+    // Fresh explicit false for LidIsPresent establishes lidless and recovers.
+    upower.setLid(false, null);
+    assert(starts === 2, 'explicit lidless false should recover capture');
+
+    // Invalidating LidIsPresent while bus owner stays the same must cancel immediately.
+    upower.setLid(null, null);
+    assert(cancels === 2, 'same-owner LidIsPresent invalidation did not cancel active probe');
+    session.stop();
+});
+
+test('Generic service honors logind LockedHint veto over inactive ScreenSaver, blocks untrusted screensavers, and cancels on lock without a backlight', () => {
+    assert(isTrustedLockerDesktop('KDE') && isTrustedLockerDesktop('X-Cinnamon'), 'trusted desktops');
+    assert(!isTrustedLockerDesktop('Hyprland') && !isTrustedLockerDesktop('sway') && !isTrustedLockerDesktop(''),
+        'unsupported lockers must not be trusted');
+
+    withTempDir(emptyBacklightDir => {
+        // 1. Conflicting reports on a machine without a backlight: ScreenSaver inactive + logind LockedHint=true -> vetoed.
+        const ss = createFakeScreenSaver({trustedScreenSaver: true, logindLocked: true});
+        const upower = createFakeUPower({lidPresent: true, lidClosed: false});
+        let starts = 0;
+        let cancels = 0;
+        let sunSamples = 0;
+        const session = createServiceSession({
+            settings: createFakeSettings({enabled: true, 'light-source': 'camera'}),
+            backend: new GenericScreenBackend({sysfsDir: emptyBacklightDir}),
+            keyboard: createFakeKeyboard(false),
+            lockMonitor: ss.monitor,
+            probeCamera: () => {
+                starts++;
+                return {cancel() { cancels++; }};
+            },
+        });
+        session.screen._connectSensor = () => {};
+        session.screen._connectUPower = () => {};
+        const origSun = session.screen._sampleSun.bind(session.screen);
+        session.screen._sampleSun = () => { sunSamples++; origSun(); };
+        session.start();
+        ss.connect();
+        ss.replyActive(false);
+        upower.attach(session.screen);
+        assert(starts === 0 && sunSamples > 0, 'positive logind LockedHint must veto inactive ScreenSaver');
+
+        // Clearing logind LockedHint unlocks and starts 1 probe.
+        ss.setLogindLocked(false);
+        assert(starts === 1 && cancels === 0, 'clearing logind LockedHint should permit capture');
+
+        // logind LockedHint turning true while probe is active must cancel immediately even if ScreenSaver stays inactive.
+        ss.setLogindLocked(true);
+        assert(cancels === 1, 'logind LockedHint=true during probe did not cancel');
+        session.stop();
+
+        // 2. Arbitrary/untrusted screensaver reporting inactive does not establish unlocked state -> solar fallback.
+        const ssUntrusted = createFakeScreenSaver({trustedScreenSaver: false, logindLocked: false});
+        let untrustedStarts = 0;
+        let untrustedSun = 0;
+        const session2 = createServiceSession({
+            settings: createFakeSettings({enabled: true, 'light-source': 'camera'}),
+            backend: new GenericScreenBackend({sysfsDir: emptyBacklightDir}),
+            keyboard: createFakeKeyboard(false),
+            lockMonitor: ssUntrusted.monitor,
+            probeCamera: () => { untrustedStarts++; return {cancel() {}}; },
+        });
+        session2.screen._connectSensor = () => {};
+        session2.screen._connectUPower = () => {};
+        const origSun2 = session2.screen._sampleSun.bind(session2.screen);
+        session2.screen._sampleSun = () => { untrustedSun++; origSun2(); };
+        session2.start();
+        ssUntrusted.connect();
+        ssUntrusted.replyActive(false);
+        createFakeUPower({lidPresent: true, lidClosed: false}).attach(session2.screen);
+        assert(untrustedStarts === 0 && untrustedSun > 0,
+            'untrusted screensaver inactivity must stay blocked and use solar fallback');
+        session2.stop();
+    });
+});
+
+test('probeCameraLux cancels cleanly during startup and force-exits delayed SIGTERM-ignoring capture processes', () => {
+    withTempDir(dir => {
+        // 1. Cancel immediately during startup before child writes PID file.
+        const startupPidFile = `${dir}/startup.pid`;
+        let startupCb = 0;
+        let startupStopped = false;
+        const h1 = probeCameraLux(() => { startupCb++; }, {
+            devicePath: null,
+            v4l2Command: null,
+            killGraceMs: 120,
+            captureCommand: [
+                'python3', '-c',
+                'import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)',
+                startupPidFile,
+            ],
+        });
+        h1.whenStopped(() => { startupStopped = true; });
+        h1.cancel();
+        assert(waitUntil(() => startupStopped, 2000), 'startup cancel did not finish teardown');
+        assert(startupCb === 0, 'cancelled startup probe invoked callback');
+        if (GLib.file_test(startupPidFile, GLib.FileTest.EXISTS)) {
+            const [, bytes] = GLib.file_get_contents(startupPidFile);
+            const pid = Number(new TextDecoder().decode(bytes).trim());
+            assert(!isPidAlive(pid), `startup-cancelled child ${pid} still alive`);
+        }
+
+        // 2. Delayed termination: child ignores SIGTERM so GJS must escalate to force_exit (SIGKILL).
+        const ignorePidFile = `${dir}/ignore-term.pid`;
+        let ignoreCb = 0;
+        let ignoreStopped = false;
+        const h2 = probeCameraLux(() => { ignoreCb++; }, {
+            devicePath: null,
+            v4l2Command: null,
+            killGraceMs: 120,
+            captureCommand: [
+                'python3', '-c',
+                'import os, pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)',
+                ignorePidFile,
+            ],
+        });
+        h2.whenStopped(() => { ignoreStopped = true; });
+        assert(waitUntil(() => GLib.file_test(ignorePidFile, GLib.FileTest.EXISTS), 2000),
+            'delayed-termination stand-in never started');
+        const [, bytes2] = GLib.file_get_contents(ignorePidFile);
+        const childPid = Number(new TextDecoder().decode(bytes2).trim());
+        assert(isPidAlive(childPid), 'stand-in child not alive before cancel');
+        h2.cancel();
+        assert(waitUntil(() => ignoreStopped, 2000), 'force_exit teardown never completed');
+        assert(!isPidAlive(childPid), `SIGTERM-ignoring child ${childPid} survived force_exit`);
+        assert(ignoreCb === 0, 'force-exited probe invoked callback');
+    });
+});
+
+test('ScreenController waits for probe teardown across rapid lock/unlock, off/on, and stop/restart with at most one live capture', () => {
+    const settings = createFakeSettings({enabled: true, 'light-source': 'camera'});
+    const ss = createFakeScreenSaver();
+    const upower = createFakeUPower({lidPresent: true, lidClosed: false});
+    let live = 0;
+    let maxLive = 0;
+    const probes = [];
+    const applied = [];
+    let sunCount = 0;
+
+    const makeProbe = cb => {
+        live++;
+        maxLive = Math.max(maxLive, live);
+        const stopListeners = [];
+        const p = {
+            cb,
+            cancelled: false,
+            stopped: false,
+            finishExit() {
+                if (this.stopped)
+                    return;
+                this.stopped = true;
+                live--;
+                for (const fn of stopListeners.splice(0))
+                    fn();
+            },
+        };
+        probes.push(p);
+        return {
+            cancel() { p.cancelled = true; },
+            whenStopped(fn) {
+                if (p.stopped)
+                    fn();
+                else
+                    stopListeners.push(fn);
+            },
+        };
+    };
+
+    const session = createServiceSession({
+        settings,
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(false),
+        lockMonitor: ss.monitor,
+        probeCamera: makeProbe,
+    });
+    session.screen._connectSensor = () => {};
+    session.screen._connectUPower = () => {};
+    const origApply = session.screen._applyReading.bind(session.screen);
+    session.screen._applyReading = (lux, unit, now) => { applied.push(lux); origApply(lux, unit, now); };
+    const origSun = session.screen._sampleSun.bind(session.screen);
+    session.screen._sampleSun = () => { sunCount++; origSun(); };
+
+    session.start();
+    ss.connect();
+    ss.replyActive(false);
+    upower.attach(session.screen);
+    assert(probes.length === 1 && live === 1, 'probe 1 should be running');
+
+    // Rapid lock -> unlock while probe 1 has been cancelled but has NOT finished exiting yet.
+    ss.emitActiveChanged(true);
+    assert(probes[0].cancelled && live === 1, 'probe 1 should be cancelling, not yet exited');
+    ss.emitActiveChanged(false);
+    assert(probes.length === 1, 'probe 2 must not start before probe 1 finishes exiting');
+
+    // Stale completion while probe 1 is stopping must do nothing.
+    const sunBefore = sunCount;
+    const appliedBefore = applied.length;
+    probes[0].cb(777);
+    probes[0].cb(null);
+    assert(applied.length === appliedBefore && sunCount === sunBefore, 'stale callback leaked during teardown');
+
+    // Probe 1 finishes exiting -> now probe 2 starts.
+    probes[0].finishExit();
+    assert(probes.length === 2 && live === 1 && maxLive === 1, 'probe 2 did not start cleanly after teardown');
+
+    // Rapid off -> on waits for probe 2 teardown before starting probe 3.
+    settings.set_boolean('enabled', false);
+    assert(probes[1].cancelled && live === 1, 'off did not cancel probe 2');
+    settings.set_boolean('enabled', true);
+    assert(probes.length === 2, 'probe 3 started before probe 2 exited');
+    probes[1].finishExit();
+    assert(probes.length === 3 && live === 1 && maxLive === 1, 'probe 3 did not start after probe 2 teardown');
+
+    // Rapid stop -> start waits for probe 3 teardown before starting probe 4.
+    session.screen.stop();
+    assert(probes[2].cancelled && live === 1, 'stop did not cancel probe 3');
+    session.screen.start();
+    upower.attach(session.screen);
+    assert(probes.length === 3, 'probe 4 started before stopped controller probe 3 exited');
+    probes[2].finishExit();
+    assert(probes.length === 4 && live === 1 && maxLive === 1, 'probe 4 did not start after stop/restart teardown');
+
+    // Lock before probe 4 finishes exiting: teardown completion must recheck eligibility and NOT spawn probe 5.
+    ss.emitActiveChanged(true);
+    probes[3].finishExit();
+    assert(probes.length === 4 && live === 0, 'teardown spawned a probe while locked');
+    session.stop();
+});
+
+test('Ordinary keyboard level notifications preserve active probe and camera sampling schedule while disabling last Auto cancels immediately', () => {
+    const settings = createFakeSettings({enabled: false, 'light-source': 'camera', 'camera-interval-minutes': 5});
+    const kb = createFakeKeyboard(true);
+    const ss = createFakeScreenSaver();
+    const upower = createFakeUPower({lidPresent: true, lidClosed: false});
+    let starts = 0;
+    let cancels = 0;
+    let lastCb = null;
+
+    const session = createServiceSession({
+        settings,
+        backend: createFakeKdeBackend(),
+        keyboard: kb,
+        lockMonitor: ss.monitor,
+        probeCamera: cb => {
+            starts++;
+            lastCb = cb;
+            return {cancel() { cancels++; }};
+        },
+    });
+    session.screen._connectSensor = () => {};
+    session.screen._connectUPower = () => {};
+    session.start();
+    ss.connect();
+    ss.replyActive(false);
+    upower.attach(session.screen);
+    const initialTimerId = session.screen._fallbackTimerId;
+    assert(starts === 1 && cancels === 0 && initialTimerId > 0, 'initial camera probe and timer did not start');
+
+    // Three ordinary keyboard level notifications while the same probe is active.
+    for (let i = 0; i < 3; i++)
+        session.screen.onKeyboardChanged();
+    assert(starts === 1 && cancels === 0 && session.screen._fallbackTimerId === initialTimerId,
+        'keyboard level notifications disturbed active probe or timer');
+
+    // Complete probe 1, then three ordinary keyboard level notifications between samples.
+    lastCb(100);
+    for (let i = 0; i < 3; i++)
+        session.screen.onKeyboardChanged();
+    assert(starts === 1 && cancels === 0 && session.screen._fallbackTimerId === initialTimerId,
+        'keyboard level notifications between samples restarted probe or timer');
+
+    // Start probe 2, then disable the last Auto control -> must cancel immediately.
+    session.screen._sampleCamera();
+    assert(starts === 2, 'second sample did not start');
+    kb.autoEnabled = false;
+    session.screen.onKeyboardChanged();
+    assert(cancels === 1 && session.screen._fallbackTimerId === 0,
+        'disabling last Auto control did not cancel active probe and timer');
+    session.stop();
 });
