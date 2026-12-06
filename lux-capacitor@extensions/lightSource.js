@@ -177,57 +177,247 @@ export function estimateCameraLux({meanLuma, exposureUs = null, gain = 1}) {
     return Math.round(Math.pow(norm, 2.2) * 800 * 10) / 10;
 }
 
+const DEFAULT_CAPTURE_COMMAND = [
+    'gst-launch-1.0', '-q', 'v4l2src', 'num-buffers=5', '!',
+    'videoconvert', '!', 'videoscale', '!',
+    'video/x-raw,format=GRAY8,width=64,height=48', '!', 'fdsink',
+];
+
+const FRAME_BYTES = 64 * 48; // 3072 bytes for GRAY8 64x48
+const CAPTURE_TIMEOUT_MS = 8_000;
+const V4L2_TIMEOUT_MS = 2_000;
+
+function parseV4l2Output(text) {
+    const out = {};
+    const expMatch = text.match(/exposure_time_absolute:\s*(\d+)/);
+    const gainMatch = text.match(/gain:\s*(\d+)/);
+    if (expMatch)
+        out.exposureUs = Number(expMatch[1]) * 100;
+    if (gainMatch && Number(gainMatch[1]) > 0)
+        out.gain = Math.max(1.0, Number(gainMatch[1]) / 16.0);
+    return out;
+}
+
 /**
- * Sample ambient light via a short-lived subprocess using GStreamer (never inside GNOME Shell).
- * Calls callback(lux | null) when finished; returns a Gio.Cancellable to abort early.
+ * Sample ambient light via direct external subprocesses (never inside GNOME Shell).
+ * GJS directly owns each spawned child from launch through exit, closing startup and
+ * force-exit races. Returns a handle with cancel() and whenStopped(cb) which fires
+ * asynchronously only after the spawned process has exited and been reaped.
  */
-export function probeCameraLux(callback) {
-    const cancellable = new Gio.Cancellable();
-    if (!GLib.file_test('/dev/video0', GLib.FileTest.EXISTS)) {
+export function probeCameraLux(callback, {
+    devicePath = '/dev/video0',
+    captureCommand = DEFAULT_CAPTURE_COMMAND,
+    v4l2Command = undefined,
+    captureTimeoutMs = CAPTURE_TIMEOUT_MS,
+    v4l2TimeoutMs = V4L2_TIMEOUT_MS,
+    killGraceMs = 500,
+} = {}) {
+    let stopped = false;
+    const stopListeners = [];
+    const notifyStopped = () => {
+        if (stopped)
+            return;
+        stopped = true;
+        for (const fn of stopListeners.splice(0))
+            fn();
+    };
+    const whenStopped = fn => {
+        if (stopped)
+            fn();
+        else
+            stopListeners.push(fn);
+    };
+
+    if (devicePath !== null && !GLib.file_test(devicePath, GLib.FileTest.EXISTS)) {
+        notifyStopped();
         callback(null);
-        return cancellable;
+        return {cancel() {}, whenStopped};
     }
-    // Grab a few frames so auto-exposure settles, then read the last grayscale frame's mean luma
-    // and (if v4l2-ctl is installed) the auto-exposure duration and gain.
-    const script = [
-        'import json, re, subprocess, sys',
-        'cmd = ["gst-launch-1.0", "-q", "v4l2src", "num-buffers=5", "!",',
-        '       "videoconvert", "!", "videoscale", "!",',
-        '       "video/x-raw,format=GRAY8,width=64,height=48", "!", "fdsink"]',
-        'p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)',
-        'frame = p.stdout[-3072:]',
-        'if p.returncode != 0 or len(frame) < 3072: sys.exit(1)',
-        'out = {"meanLuma": sum(frame) / len(frame)}',
-        'try:',
-        '    v = subprocess.run(["v4l2-ctl", "-d", "/dev/video0", "--get-ctrl=exposure_time_absolute,gain"],',
-        '                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2)',
-        '    if v.returncode == 0:',
-        '        m_exp = re.search(r"exposure_time_absolute:\\s*(\\d+)", v.stdout)',
-        '        m_gain = re.search(r"gain:\\s*(\\d+)", v.stdout)',
-        '        if m_exp: out["exposureUs"] = int(m_exp.group(1)) * 100',
-        '        if m_gain and int(m_gain.group(1)) > 0: out["gain"] = max(1.0, int(m_gain.group(1)) / 16.0)',
-        'except Exception:',
-        '    pass',
-        'print(json.dumps(out))',
-    ].join('\n');
-    try {
-        const proc = Gio.Subprocess.new(['python3', '-c', script],
-            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
-        proc.communicate_utf8_async(null, cancellable, (source, result) => {
+
+    const resolvedV4l2 = v4l2Command !== undefined
+        ? v4l2Command
+        : (devicePath ? ['v4l2-ctl', '-d', devicePath, '--get-ctrl=exposure_time_absolute,gain'] : null);
+
+    let cancelled = false;
+    let activeProc = null;
+    let activeCancellable = null;
+    let activeReaped = false;
+    let waitingReap = false;
+    let timeoutId = 0;
+    let killTimerId = 0;
+
+    const clearTimers = () => {
+        if (timeoutId) {
+            GLib.source_remove(timeoutId);
+            timeoutId = 0;
+        }
+        if (killTimerId) {
+            GLib.source_remove(killTimerId);
+            killTimerId = 0;
+        }
+    };
+
+    const terminateActive = (onExited = notifyStopped) => {
+        if (!activeProc || activeReaped)
+            return;
+        activeCancellable?.cancel();
+        try {
+            activeProc.send_signal(15); // SIGTERM
+        } catch {
+            // Process already gone.
+        }
+        if (!waitingReap) {
+            waitingReap = true;
+            const proc = activeProc;
+            proc.wait_async(null, (source, res) => {
+                waitingReap = false;
+                activeReaped = true;
+                clearTimers();
+                try {
+                    source.wait_finish(res);
+                } catch {
+                    // Already exited.
+                }
+                if (activeProc === proc)
+                    activeProc = null;
+                onExited();
+            });
+        }
+        if (!activeReaped && !killTimerId) {
+            const proc = activeProc;
+            killTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, killGraceMs, () => {
+                killTimerId = 0;
+                if (activeProc === proc && !activeReaped)
+                    proc.force_exit(); // SIGKILL directly on the process owning the device
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    };
+
+    const runStep = (argv, stepTimeoutMs, onDone) => {
+        if (cancelled) {
+            notifyStopped();
+            return;
+        }
+        let proc;
+        try {
+            proc = Gio.Subprocess.new(argv,
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+        } catch {
+            onDone(false, null);
+            return;
+        }
+        const cancellable = new Gio.Cancellable();
+        activeProc = proc;
+        activeCancellable = cancellable;
+        activeReaped = false;
+        waitingReap = false;
+        let stepTimedOut = false;
+
+        timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, stepTimeoutMs, () => {
+            timeoutId = 0;
+            stepTimedOut = true;
+            terminateActive(() => {
+                if (cancelled)
+                    notifyStopped();
+                else
+                    onDone(false, null);
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+
+        proc.communicate_async(null, cancellable, (source, result) => {
+            let stdoutBytes = null;
+            let ok = false;
             try {
-                const [, stdout] = source.communicate_utf8_finish(result);
-                if (!source.get_successful()) {
-                    callback(null);
+                [, stdoutBytes] = source.communicate_finish(result);
+                activeReaped = true;
+                clearTimers();
+                ok = source.get_successful();
+            } catch {
+                if (!activeReaped && !waitingReap) {
+                    waitingReap = true;
+                    source.wait_async(null, (p, res) => {
+                        waitingReap = false;
+                        activeReaped = true;
+                        clearTimers();
+                        try {
+                            p.wait_finish(res);
+                        } catch {
+                            // Already exited.
+                        }
+                        if (activeProc === p)
+                            activeProc = null;
+                        if (cancelled)
+                            notifyStopped();
+                        else
+                            onDone(false, null);
+                    });
                     return;
                 }
-                const data = JSON.parse((stdout ?? '').trim());
-                callback(estimateCameraLux(data));
-            } catch {
-                callback(null);
+                if (cancelled)
+                    return;
+                if (stepTimedOut)
+                    return;
             }
+            if (activeProc === proc)
+                activeProc = null;
+            if (cancelled) {
+                notifyStopped();
+                return;
+            }
+            onDone(ok && !stepTimedOut, stdoutBytes);
         });
-    } catch {
-        callback(null);
-    }
-    return cancellable;
+    };
+
+    runStep(captureCommand, captureTimeoutMs, (ok, stdoutBytes) => {
+        if (cancelled) {
+            notifyStopped();
+            return;
+        }
+        const raw = stdoutBytes ? stdoutBytes.toArray() : null;
+        if (!ok || !raw || raw.length < FRAME_BYTES) {
+            notifyStopped();
+            callback(null);
+            return;
+        }
+        let sum = 0;
+        const start = raw.length - FRAME_BYTES;
+        for (let i = start; i < raw.length; i++)
+            sum += raw[i];
+        const data = {meanLuma: sum / FRAME_BYTES};
+
+        if (!resolvedV4l2) {
+            notifyStopped();
+            callback(estimateCameraLux(data));
+            return;
+        }
+        runStep(resolvedV4l2, v4l2TimeoutMs, (vOk, vBytes) => {
+            if (cancelled) {
+                notifyStopped();
+                return;
+            }
+            if (vOk && vBytes) {
+                const text = new TextDecoder().decode(vBytes.toArray());
+                Object.assign(data, parseV4l2Output(text));
+            }
+            notifyStopped();
+            callback(estimateCameraLux(data));
+        });
+    });
+
+    return {
+        cancel() {
+            if (cancelled)
+                return;
+            cancelled = true;
+            if (!activeProc || activeReaped) {
+                clearTimers();
+                notifyStopped();
+                return;
+            }
+            terminateActive();
+        },
+        whenStopped,
+    };
 }

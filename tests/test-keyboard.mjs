@@ -1146,6 +1146,154 @@ test('The keyboard tile click goes through the controller and is restored on dis
     assert(toggles === 1 && nativeClicks === 1, 'disable did not restore the native tile click');
 });
 
+test('GNOME extension lock signal cancels an active camera probe on lock and recovers on unlock while preserving sensor and solar operation', () => {
+    const e = new Extension();
+    Main.sessionMode = {isLocked: false, connect() { return 1; }, disconnect() {}};
+    Main.panel = {statusArea: {}};
+    let cancelled = 0;
+    let probes = 0;
+    let sensorApplied = 0;
+    const settings = {
+        values: {
+            enabled: true,
+            'light-source': 'camera',
+            'camera-interval-minutes': 5,
+            anchors: '[]',
+            'anchor-unit': '',
+            'transition-speed': 'normal',
+            'light-sensitivity': 'normal',
+            'screen-min-brightness': 0,
+            'screen-max-brightness': 100,
+            'dim-on-battery': false,
+        },
+        get_boolean(k) { return !!this.values[k]; },
+        get_string(k) { return this.values[k] ?? ''; },
+        get_int(k) { return this.values[k] ?? 0; },
+        set_string() {},
+        connect() { return 1; },
+        disconnect() {},
+    };
+    const screen = new ScreenController({
+        settings,
+        backend: {value: 0.5, setSilently() {}},
+        getLockState: () => typeof Main.sessionMode?.isLocked === 'boolean' ? Main.sessionMode.isLocked : null,
+        probeCamera: () => {
+            probes++;
+            return {cancel() { cancelled++; }};
+        },
+    });
+    screen._connectSensor = () => {};
+    screen._connectUPower = () => {};
+    screen.start();
+    screen._upower = {LidIsPresent: true, LidIsClosed: false, OnBattery: false, disconnect() {}};
+    screen._onPowerChanged();
+    e._screen = screen;
+    e._menuSetupId = 0;
+    assert(probes === 1 && cancelled === 0, 'unlocked GNOME session should start 1 camera probe');
+
+    // Lock screen: immediately cancels active camera probe, while solar/sensor readings still apply.
+    Main.sessionMode.isLocked = true;
+    e._onSessionModeChanged();
+    assert(cancelled === 1, 'GNOME lock did not cancel active camera probe');
+    const origApply = screen._applyReading.bind(screen);
+    screen._applyReading = (lux, unit, now) => { sensorApplied++; origApply(lux, unit, now); };
+    screen._applyReading(80, 'lux', GLib.get_monotonic_time());
+    assert(sensorApplied === 1 && screen._lux === 80, 'sensor/solar reading blocked while locked');
+
+    // Unlock screen: recovers camera probing.
+    Main.sessionMode.isLocked = false;
+    e._onSessionModeChanged();
+    assert(probes === 2, 'GNOME unlock did not recover camera probing');
+    screen.stop();
+});
+
+test('GNOME extension disable/re-enable waits for active camera probe teardown before starting a new capture', () => {
+    Main.sessionMode = {isLocked: false, connect() { return 1; }, disconnect() {}};
+    Main.panel = {statusArea: {}};
+    let live = 0;
+    let maxLive = 0;
+    const probes = [];
+    const makeProbe = cb => {
+        live++;
+        maxLive = Math.max(maxLive, live);
+        const listeners = [];
+        const p = {
+            cb,
+            cancelled: false,
+            stopped: false,
+            finishExit() {
+                if (this.stopped)
+                    return;
+                this.stopped = true;
+                live--;
+                for (const fn of listeners.splice(0))
+                    fn();
+            },
+        };
+        probes.push(p);
+        return {
+            cancel() { p.cancelled = true; },
+            whenStopped(fn) {
+                if (p.stopped)
+                    fn();
+                else
+                    listeners.push(fn);
+            },
+        };
+    };
+    const settings = {
+        values: {
+            enabled: true,
+            'light-source': 'camera',
+            'camera-interval-minutes': 5,
+            anchors: '[]',
+            'anchor-unit': '',
+            'transition-speed': 'normal',
+            'light-sensitivity': 'normal',
+            'screen-min-brightness': 0,
+            'screen-max-brightness': 100,
+            'dim-on-battery': false,
+        },
+        get_boolean(k) { return !!this.values[k]; },
+        get_string(k) { return this.values[k] ?? ''; },
+        get_int(k) { return this.values[k] ?? 0; },
+        set_string() {},
+        connect() { return 1; },
+        disconnect() {},
+    };
+    const makeScreen = () => {
+        const s = new ScreenController({
+            settings,
+            backend: {value: 0.5, setSilently() {}},
+            getLockState: () => typeof Main.sessionMode?.isLocked === 'boolean' ? Main.sessionMode.isLocked : null,
+            probeCamera: makeProbe,
+        });
+        s._connectSensor = () => {};
+        s._connectUPower = () => {};
+        s.start();
+        s._upower = {LidIsPresent: true, LidIsClosed: false, OnBattery: false, disconnect() {}};
+        s._onPowerChanged();
+        return s;
+    };
+
+    const first = makeScreen();
+    assert(probes.length === 1 && live === 1, 'initial GNOME controller did not start probe 1');
+
+    // Simulate GNOME extension disable() followed immediately by enable() (new ScreenController instance)
+    // before probe 1 finishes exiting.
+    first.stop();
+    assert(probes[0].cancelled && live === 1, 'disable did not cancel probe 1');
+    const second = makeScreen();
+    assert(probes.length === 1 && maxLive === 1, 're-enabled GNOME controller overlapped probe 1 teardown');
+
+    probes[0].finishExit();
+    assert(probes.length === 2 && live === 1 && maxLive === 1,
+        're-enabled GNOME controller did not start probe 2 after teardown');
+    second.stop();
+    probes[1].finishExit();
+    assert(live === 0, 'final probe did not exit');
+});
+
 for (const name of ['extension.js', 'screenController.js', 'keyboardController.js', 'brightnessModel.js',
     'lightSource.js', 'prefs.js', 'preferencesPage.js', 'daemon.js', 'settingsApp.js',
     'kdeScreenBackend.js', 'genericScreenBackend.js', 'schema.js']) {
