@@ -484,7 +484,7 @@ test('Screen ignores small light fluctuations but follows real changes', () => w
         sense(lux);
     assert(targets.length === 1 && !screen._luxTimerId, 'sensor noise re-targeted the screen');
     sense(60);
-    advance(screen, 750);
+    advance(screen, 250);
     assert(targets.length === 1, 'a single reading bypassed the wait');
     advance(screen, 750);
     assert(targets.length === 2 && !screen._luxTimerId, 'a real light change was ignored');
@@ -517,7 +517,7 @@ test('Light coming back stops a dimming fade where it is, then brightens after t
     sense(200);
     advance(screen, 10000);
     sense(2);
-    advance(screen, 3500);
+    advance(screen, 5500);
     const dimTarget = targets.at(-1);
     assert(targets.length === 2 && dimTarget < targets[0], 'a lasting dark did not dim');
     screen._lastTick = GLib.get_monotonic_time() - 100_000;

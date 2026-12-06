@@ -8,13 +8,13 @@ export const BATTERY_DIM_FACTOR = 0.85;
 // Multipliers for the brightening and darkening time constants.
 export const TRANSITION_SPEEDS = Object.freeze({subtle: 2, normal: 1, fast: 0.5});
 
-const RISE_TIME_CONSTANT_SECONDS = 0.65;
+const RISE_TIME_CONSTANT_SECONDS = 0.5;
 const FALL_TIME_CONSTANT_SECONDS = 1.2;
 export const BRIGHTNESS_EPSILON = 0.003;
 export const FAST_WINDOW_US = 1_000_000;
 export const SLOW_WINDOW_US = 10_000_000;
-export const BRIGHTEN_DELAY_US = 1_000_000;
-export const DIM_DELAY_US = 3_000_000;
+export const BRIGHTEN_DELAY_US = 300_000;
+export const DIM_DELAY_US = 5_000_000;
 export const DIM_DEADBAND_SCALE = 1.5;
 const MERGE_LOG_DISTANCE = Math.log(1.3);
 const PREFERENCE_RADIUS = 1.5;
@@ -338,9 +338,12 @@ export class AmbientLightFilter {
         const directionOf = delta => this._directionOf(delta, sensitivity);
         let target = logLux(targetLux);
         const fastDirection = directionOf(fast - target);
-        // The newest reading must agree too, so averages that still remember a shadow cannot act after it ends.
-        const agree = directionOf(slow - target) === fastDirection &&
-            this.latestDirection(targetLux, sensitivity) === fastDirection;
+        // Brightening uses fast + latest agreement for snappy dim -> bright response;
+        // dimming also requires the 10 s slow average so passing shadows never dim.
+        const latestMatch = this.latestDirection(targetLux, sensitivity) === fastDirection;
+        const agree = fastDirection > 0
+            ? latestMatch
+            : (directionOf(slow - target) === fastDirection && latestMatch);
         const direction = agree ? fastDirection : 0;
         if (direction !== this.direction) {
             this.direction = direction;
