@@ -105,17 +105,30 @@ const near = (a, b) => Math.abs(a - b) < 1e-9;
     assert(filter.fastLux(13 * second) === 255 && filter.samples.length === 1,
         'Silent sensor did not retain just the reading still in effect');
 }
-for (const [initial, held, delay] of [[0, 9999, BRIGHTEN_DELAY_US / second], [9999, 0, DIM_DELAY_US / second]]) {
+// Brightening reacts quickly via fast + latest agreement (not blocked by 10 s slow window);
+// dimming requires slow agreement plus the longer DIM_DELAY_US wait.
+{
     const filter = new AmbientLightFilter();
-    filter.record(initial, -10 * second);
-    filter.record(held, 0);
-    const evaluate = seconds => filter.evaluate(initial, 'normal', seconds * second);
-    assert(evaluate(0).pending, 'Held reading did not request evaluation');
+    filter.record(0, -10 * second);
+    filter.record(9999, 0);
+    const evaluate = seconds => filter.evaluate(0, 'normal', seconds * second);
+    assert(evaluate(0).pending, 'Held rise did not request evaluation');
+    assert(evaluate(0.05).retarget === null, 'Started brightening before fast threshold + wait');
+    assert(evaluate(0.05 + BRIGHTEN_DELAY_US / second - 0.001).retarget === null, 'Brightened before wait');
+    const result = evaluate(0.05 + BRIGHTEN_DELAY_US / second);
+    assert(result.retarget !== null && result.retarget > 0, 'Steady brighten did not fire promptly');
+}
+{
+    const filter = new AmbientLightFilter();
+    filter.record(9999, -10 * second);
+    filter.record(0, 0);
+    const evaluate = seconds => filter.evaluate(9999, 'normal', seconds * second);
+    assert(evaluate(0).pending, 'Held dim did not request evaluation');
     assert(evaluate(0.1).retarget === null, 'Slow mean was still within its dead band');
     assert(evaluate(0.25).retarget === null, 'Started a fade at the threshold crossing');
-    assert(evaluate(0.25 + delay - 0.001).retarget === null, 'Retargeted before the full wait');
-    const result = evaluate(0.25 + delay);
-    assert(result.retarget === held && !result.pending, 'Steady change did not finish on time');
+    assert(evaluate(0.25 + DIM_DELAY_US / second - 0.001).retarget === null, 'Dimmed before the full wait');
+    const result = evaluate(0.25 + DIM_DELAY_US / second);
+    assert(result.retarget === 0 && !result.pending, 'Steady dim did not finish on time');
 }
 {
     const filter = new AmbientLightFilter();
@@ -148,11 +161,11 @@ for (const [initial, held, delay] of [[0, 9999, BRIGHTEN_DELAY_US / second], [99
     filter.record(0, 4 * second);
     assert(evaluate(5).retarget === null, 'Interrupted change fired');
     filter.record(99, 5 * second);
-    evaluate(7);
-    assert(evaluate(7.75).retarget === null, 'Old wait survived an interruption');
-    filter.record(9999, 7.75 * second);
-    const result = evaluate(8);
-    assert(near(result.retarget, Math.expm1((3 * Math.log(100) + Math.log(10000)) / 4)) && result.pending,
+    evaluate(6);
+    assert(evaluate(6.2).retarget === null, 'Old wait survived an interruption');
+    filter.record(9999, 6.2 * second);
+    const result = evaluate(6.3);
+    assert(near(result.retarget, Math.expm1((0.9 * Math.log(100) + 0.1 * Math.log(10000)))) && result.pending,
         'Retarget did not use the fast mean or lost a further pending rise');
 }
 {
