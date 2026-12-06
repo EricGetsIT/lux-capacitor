@@ -4,7 +4,9 @@ import GLib from 'gi://GLib';
 
 import {
     ServiceLockMonitor,
+    authoritativeLockerNames,
     createServiceSession,
+    createShutdownHandler,
     isTrustedLockerDesktop,
     selectScreenBackend,
 } from '../lux-capacitor@extensions/daemon.js';
@@ -287,19 +289,34 @@ function createFakeSettings(initial = {}) {
     };
 }
 
-function createFakeScreenSaver({trustedScreenSaver = true, logindLocked = false, autoConnectLogind = true} = {}) {
-    let owner = ':1.50';
+function createFakeScreenSaver({
+    desktop = 'KDE',
+    trustedScreenSaver = undefined,
+    screenSaverOwner = ':1.50',
+    lockerOwners = undefined,
+    logindLocked = false,
+    autoConnectLogind = true,
+    logindError = null,
+    autoResolveLocker = true,
+} = {}) {
+    let owner = screenSaverOwner;
     let userOwner = ':1.51';
     let sessionOwner = ':1.52';
+    let sessionPath = '/org/freedesktop/login1/session/_1';
     let currentLogindLocked = logindLocked;
     let pendingGetActive = [];
+    let pendingNameOwners = [];
+    let pendingSessionCallbacks = [];
     const handlers = new Map();
     const userHandlers = new Map();
     const sessionHandlers = new Map();
     let nextId = 1;
     let createCb = null;
     let createUserCb = null;
-    let createSessionCb = null;
+    const effectiveDesktop = trustedScreenSaver === false ? 'Hyprland' : desktop;
+    const resolvedLockerOwners = lockerOwners ?? Object.fromEntries(
+        authoritativeLockerNames(effectiveDesktop).map(name => [name, screenSaverOwner]));
+
     const proxy = {
         get_name_owner: () => owner,
         connect(sig, cb) { const id = nextId++; handlers.set(id, {sig, cb}); return id; },
@@ -307,12 +324,12 @@ function createFakeScreenSaver({trustedScreenSaver = true, logindLocked = false,
         GetActiveRemote(cb) { pendingGetActive.push(cb); },
     };
     const userProxy = {
-        Display: ['1', '/org/freedesktop/login1/session/_1'],
+        get Display() { return ['1', sessionPath]; },
         get_name_owner: () => userOwner,
         connect(sig, cb) { const id = nextId++; userHandlers.set(id, {sig, cb}); return id; },
         disconnect(id) { userHandlers.delete(id); },
     };
-    const sessionProxy = {
+    const makeSessionProxy = () => ({
         get_name_owner: () => sessionOwner,
         get_cached_property(name) {
             if (name !== 'LockedHint' || typeof currentLogindLocked !== 'boolean')
@@ -321,7 +338,8 @@ function createFakeScreenSaver({trustedScreenSaver = true, logindLocked = false,
         },
         connect(sig, cb) { const id = nextId++; sessionHandlers.set(id, {sig, cb}); return id; },
         disconnect(id) { sessionHandlers.delete(id); },
-    };
+    });
+    let sessionProxy = makeSessionProxy();
     const emit = (map, target, sig, ...args) => {
         for (const [, h] of [...map]) {
             if (h.sig === sig)
@@ -329,17 +347,26 @@ function createFakeScreenSaver({trustedScreenSaver = true, logindLocked = false,
         }
     };
     const monitor = new ServiceLockMonitor({
-        trustedScreenSaver,
+        desktop: effectiveDesktop,
         createProxy(_cancellable, done) { createCb = done; },
+        getNameOwner(busName, _cancellable, done) {
+            const resolved = resolvedLockerOwners[busName] ?? null;
+            if (autoResolveLocker)
+                done(resolved, resolved ? null : new Error('no owner'));
+            else
+                pendingNameOwners.push({busName, done});
+        },
         createLoginUserProxy(_cancellable, done) {
             createUserCb = done;
             if (autoConnectLogind)
-                done(userProxy, null);
+                done(logindError ? null : userProxy, logindError);
         },
-        createLoginSessionProxy(_path, _cancellable, done) {
-            createSessionCb = done;
+        createLoginSessionProxy(path, _cancellable, done) {
+            sessionProxy = makeSessionProxy();
             if (autoConnectLogind)
                 done(sessionProxy, null);
+            else
+                pendingSessionCallbacks.push({path, proxy: sessionProxy, done});
         },
     });
     return {
@@ -347,8 +374,15 @@ function createFakeScreenSaver({trustedScreenSaver = true, logindLocked = false,
         connect(error = null) { createCb?.(error ? null : proxy, error); },
         connectLogind(error = null) {
             createUserCb?.(error ? null : userProxy, error);
-            if (!error)
-                createSessionCb?.(sessionProxy, null);
+        },
+        resolveNextSession(error = null) {
+            const entry = pendingSessionCallbacks.shift();
+            entry?.done(error ? null : entry.proxy, error);
+            return entry;
+        },
+        resolveLockerOwner(authOwner, error = null) {
+            const entry = pendingNameOwners.shift();
+            entry?.done(error ? null : authOwner, error);
         },
         replyActive(active, error = null) {
             const cb = pendingGetActive.shift();
@@ -357,13 +391,23 @@ function createFakeScreenSaver({trustedScreenSaver = true, logindLocked = false,
         emitActiveChanged(active) {
             emit(handlers, proxy, 'g-signal', owner, 'ActiveChanged', new GLib.Variant('(b)', [active]));
         },
-        setOwner(nextOwner) {
+        setOwner(nextOwner, nextLockerOwners = null) {
             owner = nextOwner;
+            if (nextLockerOwners)
+                Object.assign(resolvedLockerOwners, nextLockerOwners);
             emit(handlers, proxy, 'notify::g-name-owner');
         },
         setLogindLocked(next) {
             currentLogindLocked = next;
             emit(sessionHandlers, sessionProxy, 'g-properties-changed');
+        },
+        setLogindUserOwner(nextOwner) {
+            userOwner = nextOwner;
+            emit(userHandlers, userProxy, 'notify::g-name-owner');
+        },
+        setLogindSession(nextPath) {
+            sessionPath = nextPath;
+            emit(userHandlers, userProxy, 'g-properties-changed');
         },
         setLogindOwner(nextOwner) {
             sessionOwner = nextOwner;
@@ -1109,4 +1153,330 @@ test('Ordinary keyboard level notifications preserve active probe and camera sam
     assert(cancels === 1 && session.screen._fallbackTimerId === 0,
         'disabling last Auto control did not cancel active probe and timer');
     session.stop();
+});
+
+test('ServiceLockMonitor verifies authoritative locker owner and rejects logind errors, owner replacement, and stale replies', () => {
+    assert(authoritativeLockerNames('KDE').join() === 'org.kde.screensaver', 'KDE authoritative locker');
+    assert(authoritativeLockerNames('XFCE').length === 0, 'XFCE must not be allowlisted');
+
+    // 1. Allowlisted desktop (KDE) with an unrelated ScreenSaver owner -> 0 probes, solar fallback.
+    const ssUnrelated = createFakeScreenSaver({
+        desktop: 'KDE',
+        screenSaverOwner: ':1.99',
+        lockerOwners: {'org.kde.screensaver': ':1.50'},
+        logindLocked: false,
+    });
+    let starts1 = 0;
+    let sun1 = 0;
+    const s1 = createServiceSession({
+        settings: createFakeSettings({enabled: true, 'light-source': 'camera'}),
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(false),
+        lockMonitor: ssUnrelated.monitor,
+        probeCamera: () => { starts1++; return {cancel() {}}; },
+    });
+    s1.screen._connectSensor = () => {};
+    s1.screen._connectUPower = () => {};
+    const origSun1 = s1.screen._sampleSun.bind(s1.screen);
+    s1.screen._sampleSun = () => { sun1++; origSun1(); };
+    s1.start();
+    ssUnrelated.connect();
+    ssUnrelated.replyActive(false);
+    createFakeUPower({lidPresent: true, lidClosed: false}).attach(s1.screen);
+    assert(ssUnrelated.monitor.locked === null && starts1 === 0 && sun1 > 0,
+        'unrelated ScreenSaver owner on KDE must stay unknown and use solar fallback');
+    s1.stop();
+
+    // 2. Logind initialization error must NOT grant permission even with verified KDE locker inactive.
+    const ssLogindErr = createFakeScreenSaver({
+        desktop: 'KDE',
+        logindError: new Error('logind unavailable'),
+    });
+    let starts2 = 0;
+    const s2 = createServiceSession({
+        settings: createFakeSettings({enabled: true, 'light-source': 'camera'}),
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(false),
+        lockMonitor: ssLogindErr.monitor,
+        probeCamera: () => { starts2++; return {cancel() {}}; },
+    });
+    s2.screen._connectSensor = () => {};
+    s2.screen._connectUPower = () => {};
+    s2.start();
+    ssLogindErr.connect();
+    ssLogindErr.replyActive(false);
+    createFakeUPower({lidPresent: true, lidClosed: false}).attach(s2.screen);
+    assert(ssLogindErr.monitor.locked === null && starts2 === 0,
+        'logind init error must not silently grant camera permission');
+    s2.stop();
+
+    // 3. Owner replacement + stale reply + recovery with fresh evidence (known Plasma locker).
+    const ssReplace = createFakeScreenSaver({
+        desktop: 'KDE',
+        screenSaverOwner: ':1.50',
+        lockerOwners: {'org.kde.screensaver': ':1.50'},
+        autoConnectLogind: false,
+        autoResolveLocker: false,
+        logindLocked: false,
+    });
+    let starts3 = 0;
+    let cancels3 = 0;
+    const s3 = createServiceSession({
+        settings: createFakeSettings({enabled: true, 'light-source': 'camera'}),
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(false),
+        lockMonitor: ssReplace.monitor,
+        probeCamera: () => { starts3++; return {cancel() { cancels3++; }}; },
+    });
+    s3.screen._connectSensor = () => {};
+    s3.screen._connectUPower = () => {};
+    s3.start();
+    createFakeUPower({lidPresent: true, lidClosed: false}).attach(s3.screen);
+    ssReplace.connect();
+    ssReplace.connectLogind();
+    // Stale old session reply after session replacement must be ignored.
+    const oldSession = ssReplace.resolveNextSession;
+    ssReplace.setLogindSession('/org/freedesktop/login1/session/_2');
+    ssReplace.resolveNextSession(); // resolves stale session _1 -> ignored
+    ssReplace.replyActive(false);
+    ssReplace.resolveLockerOwner(':1.50');
+    assert(starts3 === 0, 'stale logind session _1 reply must not authorize capture');
+    ssReplace.resolveNextSession(); // resolves current session _2 with LockedHint=false -> authorized!
+    assert(ssReplace.monitor.locked === false && starts3 === 1, 'known Plasma locker should authorize capture');
+
+    // ScreenSaver owner replaced by unrelated owner -> cancels active probe; stale old GetActive ignored.
+    ssReplace.setOwner(':1.77', {'org.kde.screensaver': ':1.50'});
+    assert(cancels3 === 1 && ssReplace.monitor.locked === null, 'owner replacement must cancel active probe');
+    ssReplace.replyActive(false);
+    ssReplace.resolveLockerOwner(':1.50'); // mismatch with :1.77
+    assert(starts3 === 1, 'mismatched replacement owner must not resume capture');
+
+    // Fresh Plasma owner (:1.88) owns both ScreenSaver and org.kde.screensaver -> recovers!
+    ssReplace.setOwner(':1.88', {'org.kde.screensaver': ':1.88'});
+    ssReplace.replyActive(false);
+    ssReplace.resolveLockerOwner(':1.88');
+    assert(ssReplace.monitor.locked === false && starts3 === 2, 'fresh verified Plasma owner should recover');
+    void oldSession;
+    s3.stop();
+});
+
+test('Joining an existing Sun or Camera fallback source reuses the recent 1000 lux reading and survives unrelated IIO notifications mid-fade', () => {
+    for (const mode of ['sun', 'camera']) {
+        const settings = createFakeSettings({
+            enabled: false,
+            'light-source': mode,
+            'camera-interval-minutes': 5,
+        });
+        const kb = createFakeKeyboard(true);
+        const ss = createFakeScreenSaver();
+        const upower = createFakeUPower({lidPresent: true, lidClosed: false});
+        const backend = {value: 0.2, stepSize: 0.001, setSilently() {}, start() {}, stop() {}};
+        let cameraStarts = 0;
+        let lastCamCb = null;
+
+        const session = createServiceSession({
+            settings,
+            backend,
+            keyboard: kb,
+            lockMonitor: ss.monitor,
+            probeCamera: cb => {
+                cameraStarts++;
+                lastCamCb = cb;
+                return {cancel() {}};
+            },
+        });
+        session.screen._connectSensor = () => {
+            session.screen._sensor = {
+                HasAmbientLight: false,
+                LightLevel: 0,
+                LightLevelUnit: 'lux',
+                get_name_owner: () => ':1.10',
+                ReleaseLightRemote() {},
+                disconnect() {},
+            };
+            session.screen._sensorChecked = true;
+        };
+        session.screen._connectUPower = () => {};
+        session.start();
+        ss.connect();
+        ss.replyActive(false);
+        upower.attach(session.screen);
+
+        const initialTimerId = session.screen._fallbackTimerId;
+        assert(initialTimerId > 0, `${mode}: fallback timer did not start for Keyboard Auto`);
+        if (mode === 'camera') {
+            assert(cameraStarts === 1 && lastCamCb, 'camera: initial probe did not start');
+            lastCamCb(1000);
+        } else {
+            session.screen._applyReading(1000, 'lux', GLib.get_monotonic_time(), 'sun');
+        }
+        assert(session.screen._lux === 1000, `${mode}: 1000 lux reading not stored`);
+
+        // Enable Screen Auto while Keyboard Auto stays ON -> must immediately target & start fade
+        // without replacing the fallback timer or reopening the camera.
+        settings.set_boolean('enabled', true);
+        assert(session.screen._target !== null && session.screen._timerId > 0,
+            `${mode}: enabling Screen Auto did not immediately target and start fade from 1000 lux`);
+        assert(session.screen._fallbackTimerId === initialTimerId,
+            `${mode}: joining existing source replaced fallback timer`);
+        if (mode === 'camera')
+            assert(cameraStarts === 1, 'camera: enabling Screen Auto reopened webcam solely to replay reading');
+
+        const targetBefore = session.screen._target;
+        const fadeBefore = session.screen._timerId;
+
+        // Unrelated IIO property and owner notifications mid-fade must not disturb target, reading, or fade.
+        session.screen._onSensorPropertiesChanged();
+        session.screen._onSensorOwnerChanged();
+        assert(session.screen._lux === 1000 && session.screen._target === targetBefore &&
+            session.screen._timerId === fadeBefore,
+            `${mode}: unrelated IIO notification disturbed fallback reading, target, or fade`);
+        assert(session.screen._fallbackTimerId === initialTimerId,
+            `${mode}: unrelated IIO notification replaced fallback timer`);
+        if (mode === 'camera')
+            assert(cameraStarts === 1, 'camera: unrelated IIO notification spawned extra camera probe');
+
+        session.stop();
+    }
+});
+
+test('Known closed lid is preserved across same-owner UPower property invalidation until confirmed open, while lidless stays functional', () => {
+    const settings = createFakeSettings({enabled: true, 'light-source': 'sun'});
+    const kbEvents = [];
+    const kb = {
+        autoEnabled: true,
+        enable() {},
+        disable() {},
+        setLidClosed(closed) { kbEvents.push(closed); },
+        onSensorLevel() {},
+    };
+    const ss = createFakeScreenSaver();
+    const upower = createFakeUPower({lidPresent: true, lidClosed: true});
+    let sunSamples = 0;
+
+    const session = createServiceSession({
+        settings,
+        backend: createFakeKdeBackend(),
+        keyboard: kb,
+        lockMonitor: ss.monitor,
+    });
+    session.screen._connectSensor = () => {};
+    session.screen._connectUPower = () => {};
+    const origSun = session.screen._sampleSun.bind(session.screen);
+    session.screen._sampleSun = () => { sunSamples++; origSun(); };
+    session.start();
+    upower.attach(session.screen);
+    assert(kbEvents.join() === 'true', 'initial closed lid should notify keyboard');
+
+    // closed -> unknown -> closed with same bus owner: zero reopens, zero sun samples.
+    const sunBefore = sunSamples;
+    upower.setLid(true, null);
+    upower.setLid(null, null);
+    upower.setLid(true, true);
+    assert(kbEvents.join() === 'true' && sunSamples === sunBefore,
+        `closed -> unknown -> closed leaked reopen or sample (kb=${kbEvents.join()}, sun=${sunSamples - sunBefore})`);
+
+    // closed -> unknown -> open with same bus owner: zero during unknown, exactly one reopen on open.
+    upower.setLid(true, null);
+    assert(kbEvents.join() === 'true' && sunSamples === sunBefore,
+        'unknown interval after closed lid reopened or sampled');
+    upower.setLid(true, false);
+    assert(kbEvents.join() === 'true,false' && sunSamples > sunBefore,
+        `confirmed open must emit exactly one reopen and resume sampling (kb=${kbEvents.join()})`);
+
+    // Explicitly lidless hardware remains functional.
+    upower.setLid(false, null);
+    assert(session.screen._lidState === 'lidless' && !session.screen._lidClosed,
+        'explicitly lidless hardware must stay open/functional');
+    session.stop();
+});
+
+test('Daemon shutdown handler keeps main loop dispatching until delayed capture child exits and exits immediately with no probe', () => {
+    withTempDir(dir => {
+        // 1. Active probe with delayed SIGTERM-ignoring capture child.
+        const pidFile = `${dir}/shutdown.pid`;
+        const ss = createFakeScreenSaver();
+        const upower = createFakeUPower({lidPresent: true, lidClosed: false});
+        const session = createServiceSession({
+            settings: createFakeSettings({enabled: true, 'light-source': 'camera'}),
+            backend: createFakeKdeBackend(),
+            keyboard: createFakeKeyboard(false),
+            lockMonitor: ss.monitor,
+            probeCamera: cb => probeCameraLux(cb, {
+                devicePath: null,
+                v4l2Command: null,
+                killGraceMs: 120,
+                captureCommand: [
+                    'python3', '-c',
+                    'import os, pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)',
+                    pidFile,
+                ],
+            }),
+        });
+        session.screen._connectSensor = () => {};
+        session.screen._connectUPower = () => {};
+        session.start();
+        ss.connect();
+        ss.replyActive(false);
+        upower.attach(session.screen);
+
+        assert(waitUntil(() => GLib.file_test(pidFile, GLib.FileTest.EXISTS), 2000),
+            'shutdown stand-in capture process never started');
+        const [, bytes] = GLib.file_get_contents(pidFile);
+        const childPid = Number(new TextDecoder().decode(bytes).trim());
+        assert(isPidAlive(childPid), 'shutdown stand-in not alive before SIGTERM');
+
+        const loop = new GLib.MainLoop(null, false);
+        const events = [];
+        const requestShutdown = createShutdownHandler(session, loop, {
+            onStopped() {
+                assert(!isPidAlive(childPid), 'onStopped fired while capture child was still alive');
+                events.push('child-exited');
+            },
+        });
+        const failsafeId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2500, () => {
+            loop.quit();
+            return GLib.SOURCE_REMOVE;
+        });
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            requestShutdown();
+            // Repeated stop request must be a safe no-op.
+            requestShutdown();
+            return GLib.SOURCE_REMOVE;
+        });
+        loop.run();
+        GLib.source_remove(failsafeId);
+        events.push('loop-exited');
+        assert(events.join() === 'child-exited,loop-exited',
+            `wrong daemon shutdown ordering: ${events.join()}`);
+        assert(!isPidAlive(childPid), `capture child ${childPid} left behind after daemon shutdown`);
+
+        // 2. No active probe: exits promptly.
+        const ss2 = createFakeScreenSaver();
+        const session2 = createServiceSession({
+            settings: createFakeSettings({enabled: false, 'light-source': 'camera'}),
+            backend: createFakeKdeBackend(),
+            keyboard: createFakeKeyboard(false),
+            lockMonitor: ss2.monitor,
+            probeCamera: () => ({cancel() {}}),
+        });
+        session2.screen._connectSensor = () => {};
+        session2.screen._connectUPower = () => {};
+        session2.start();
+        const loop2 = new GLib.MainLoop(null, false);
+        const events2 = [];
+        const requestShutdown2 = createShutdownHandler(session2, loop2, {
+            onStopped() { events2.push('stopped'); },
+        });
+        const t0 = GLib.get_monotonic_time();
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            requestShutdown2();
+            return GLib.SOURCE_REMOVE;
+        });
+        loop2.run();
+        const elapsedMs = (GLib.get_monotonic_time() - t0) / 1000;
+        events2.push('loop-exited');
+        assert(events2.join() === 'stopped,loop-exited' && elapsedMs < 200,
+            `no-probe shutdown failed or was slow: ${events2.join()} (${elapsedMs} ms)`);
+    });
 });

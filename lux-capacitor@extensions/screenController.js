@@ -110,6 +110,7 @@ export class ScreenController {
         this._saveAnchorsId = 0;
         this._autoEnabled = this._settings.get_boolean('enabled');
         this._lux = null;
+        this._luxSource = null;
         this._targetLux = null;
         this._luxFilter = new AmbientLightFilter();
         this._luxTimerId = 0;
@@ -173,6 +174,7 @@ export class ScreenController {
         teardownWaiters.delete(this._teardownWaiter);
         this._stopFallbackSource();
         this._releaseSensor();
+        this._resetSensorState();
         this._cancellable?.cancel();
 
         if (this._sensor) {
@@ -243,10 +245,18 @@ export class ScreenController {
 
         if (enabled) {
             this._updateLightSource();
-            if (this._sensorClaimed)
+            if (this._sensorClaimed) {
                 this._readLux();
-            else
+            } else if (this._sensorDesired()) {
                 this._claimSensor();
+            } else if (!this._lidClosed && this._lux !== null) {
+                const active = this._activeLightSource();
+                const matches = this._luxSource === active ||
+                    (active === 'camera' && !this._cameraEligible() && this._luxSource === 'sun');
+                // Join an existing fallback source immediately with its most recent eligible reading.
+                if (matches)
+                    this._screenReading(this._lux, GLib.get_monotonic_time());
+            }
         } else {
             this._updateSensorClaim();
             this._updateLightSource();
@@ -263,12 +273,31 @@ export class ScreenController {
         this._lastKeyboardAuto = autoEnabled;
         if (autoChanged)
             this._updateLightSource();
-        if (resumedAuto && this._sensorClaimed)
-            this._readLux();
+        if (resumedAuto) {
+            if (this._sensorClaimed)
+                this._readLux();
+            else if (!this._lidClosed && this._lux !== null &&
+                this._luxSource === this._activeLightSource())
+                this._keyboard?.onSensorLevel(this._lux);
+        }
     }
 
     onLockStateChanged() {
         this._onCameraEligibilityChanged();
+    }
+
+    whenCameraStopped(cb) {
+        if (!this._cameraProbe && stoppingCameraProbes.size === 0) {
+            cb();
+            return;
+        }
+        const waiter = () => {
+            if (this._cameraProbe || stoppingCameraProbes.size > 0)
+                return;
+            teardownWaiters.delete(waiter);
+            cb();
+        };
+        teardownWaiters.add(waiter);
     }
 
     _configuredLightSource() {
@@ -412,10 +441,18 @@ export class ScreenController {
     }
 
     _stopFallbackSource() {
+        const hadFallback = this._fallbackMode !== null || this._fallbackTimerId !== 0 ||
+            this._cameraProbe !== null;
         this._fallbackTimerId = removeSource(this._fallbackTimerId);
         this._fallbackMode = null;
         this._cancelCameraProbe();
         this._cameraSampledWhileEligible = false;
+        if (hadFallback && (this._luxSource === 'sun' || this._luxSource === 'camera')) {
+            this._lux = null;
+            this._luxSource = null;
+            this._resetLuxFilter();
+            this._stopTimer();
+        }
     }
 
     _sampleSun() {
@@ -423,7 +460,7 @@ export class ScreenController {
             return;
         const loc = detectLocation({settings: this._settings});
         const lux = sunElevationToLux(sunElevation(new Date(), loc.latitude, loc.longitude));
-        this._applyReading(lux, 'lux', GLib.get_monotonic_time());
+        this._applyReading(lux, 'lux', GLib.get_monotonic_time(), 'sun');
     }
 
     _sampleCamera() {
@@ -454,7 +491,7 @@ export class ScreenController {
             if (!this._cameraEligible())
                 return;
             if (lux !== null)
-                this._applyReading(lux, 'lux', GLib.get_monotonic_time());
+                this._applyReading(lux, 'lux', GLib.get_monotonic_time(), 'camera');
             else
                 this._sampleSun();
         });
@@ -599,7 +636,11 @@ export class ScreenController {
         const lidStateChanged = nextLidState !== this._lidState;
         this._lidState = nextLidState;
 
-        const lidClosed = nextLidState === 'closed';
+        // Preserve a known closed lid across UPower property invalidation (unknown);
+        // only confirmed open or lidless reopens the lid.
+        const lidClosed = nextLidState === 'closed' ? true
+            : (nextLidState === 'open' || nextLidState === 'lidless') ? false
+            : this._lidClosed;
         if (lidClosed !== this._lidClosed) {
             this._lidClosed = lidClosed;
             this._onLidChanged();
@@ -621,6 +662,7 @@ export class ScreenController {
     _onLidChanged() {
         this._keyboard?.setLidClosed(this._lidClosed);
         if (this._lidClosed) {
+            this._resetLuxFilter();
             this._stopTimer();
             this._lux = null;
         }
@@ -670,7 +712,9 @@ export class ScreenController {
     }
 
     _onSensorOwnerChanged() {
-        this._resetSensorState();
+        const hadSensor = this._sensorClaimed || this._fallbackMode === null;
+        if (hadSensor)
+            this._resetSensorState();
         this._sensorGeneration++;
         this._claimPending = false;
         this._sensorClaimed = false;
@@ -729,10 +773,12 @@ export class ScreenController {
     }
 
     _releaseSensor() {
-        this._resetSensorState();
-        if (!this._sensorClaimed || !this._sensor)
+        if (!this._sensorClaimed)
             return;
+        this._resetSensorState();
         this._sensorClaimed = false;
+        if (!this._sensor)
+            return;
         this._sensor.ReleaseLightRemote((_result, error) => {
             if (error && !this._destroyed)
                 console.error(`Lux Capacitor: could not release light sensor: ${error}`);
@@ -745,6 +791,7 @@ export class ScreenController {
         this._resetLuxFilter();
         this._stopTimer();
         this._lux = null;
+        this._luxSource = null;
     }
 
     _readLux() {
@@ -770,10 +817,10 @@ export class ScreenController {
             return;
         }
         this._sensorSettleId = removeSource(this._sensorSettleId);
-        this._applyReading(lux, unit, now);
+        this._applyReading(lux, unit, now, 'sensor');
     }
 
-    _applyReading(lux, unit, now) {
+    _applyReading(lux, unit, now, source = 'sensor') {
         const anchorsChangedUnit = this._anchorUnit && this._anchorUnit !== unit;
         if (anchorsChangedUnit)
             this._clearAnchors();
@@ -783,6 +830,7 @@ export class ScreenController {
         }
         this._unit = unit;
         this._lux = lux;
+        this._luxSource = source;
         if (this._autoEnabled)
             this._screenReading(lux, now);
         this._keyboard?.onSensorLevel(lux);

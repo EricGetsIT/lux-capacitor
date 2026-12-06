@@ -16,7 +16,18 @@ const SCREENSAVER_NAME = 'org.freedesktop.ScreenSaver';
 const SCREENSAVER_PATH = '/org/freedesktop/ScreenSaver';
 const LOGIN_NAME = 'org.freedesktop.login1';
 const USER_SELF_PATH = '/org/freedesktop/login1/user/self';
-const TRUSTED_LOCKER_DESKTOPS = new Set(['KDE', 'GNOME', 'X-Cinnamon', 'Cinnamon', 'MATE', 'XFCE', 'Budgie']);
+
+// Map desktops with an integrated native session locker to the well-known D-Bus name
+// that must share the exact unique bus owner of org.freedesktop.ScreenSaver.
+// Desktops with configurable/separate lockers (e.g. Xfce, Sway, Hyprland) are omitted
+// so Camera mode conservatively stays on the solar fallback there.
+const AUTHORITATIVE_LOCKERS = Object.freeze({
+    KDE: 'org.kde.screensaver',
+    GNOME: 'org.gnome.ScreenSaver',
+    'X-Cinnamon': 'org.cinnamon.ScreenSaver',
+    Cinnamon: 'org.cinnamon.ScreenSaver',
+    MATE: 'org.mate.ScreenSaver',
+});
 
 const ScreenSaverProxy = Gio.DBusProxy.makeProxyWrapper(`
 <node>
@@ -44,9 +55,19 @@ const LoginSessionProxy = Gio.DBusProxy.makeProxyWrapper(`
   </interface>
 </node>`);
 
-/** Whether XDG_CURRENT_DESKTOP identifies a desktop whose native locker owns org.freedesktop.ScreenSaver. */
+/** Return the authoritative locker bus names expected for XDG_CURRENT_DESKTOP. */
+export function authoritativeLockerNames(desktop = GLib.getenv('XDG_CURRENT_DESKTOP') ?? '') {
+    const names = [];
+    for (const part of desktop.split(':')) {
+        const busName = AUTHORITATIVE_LOCKERS[part];
+        if (busName && !names.includes(busName))
+            names.push(busName);
+    }
+    return names;
+}
+
 export function isTrustedLockerDesktop(desktop = GLib.getenv('XDG_CURRENT_DESKTOP') ?? '') {
-    return desktop.split(':').some(part => TRUSTED_LOCKER_DESKTOPS.has(part));
+    return authoritativeLockerNames(desktop).length > 0;
 }
 
 function readCachedBoolean(proxy, name) {
@@ -61,10 +82,26 @@ function readCachedBoolean(proxy, name) {
     return typeof val === 'boolean' ? val : null;
 }
 
+function defaultGetNameOwner(busName, cancellable, done) {
+    Gio.DBus.session.call(
+        'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+        'GetNameOwner', new GLib.Variant('(s)', [busName]),
+        new GLib.VariantType('(s)'), Gio.DBusCallFlags.NONE, 1000, cancellable,
+        (conn, res) => {
+            try {
+                const [owner] = conn.call_finish(res).deep_unpack();
+                done(owner || null, null);
+            } catch (error) {
+                done(null, error);
+            }
+        });
+}
+
 /**
  * Observe session lock state independently of screen-backlight discovery.
- * Combines org.freedesktop.ScreenSaver (trusted desktop lockers such as Plasma's
- * kscreenlocker) with org.freedesktop.login1.Session.LockedHint (affirmative lock veto).
+ * Verifies that org.freedesktop.ScreenSaver is owned by the desktop's authoritative
+ * locker bus name AND requires explicit logind LockedHint === false for unlock.
+ * Affirmative lock evidence from either source always vetoes camera access.
  * Returns true (locked), false (known unlocked), or null (unknown).
  */
 export class ServiceLockMonitor {
@@ -72,7 +109,8 @@ export class ServiceLockMonitor {
         createProxy = null,
         createLoginUserProxy = null,
         createLoginSessionProxy = null,
-        trustedScreenSaver = null,
+        getNameOwner = null,
+        desktop = null,
     } = {}) {
         this._createProxy = createProxy ?? ((cancellable, done) => {
             new ScreenSaverProxy(Gio.DBus.session, SCREENSAVER_NAME, SCREENSAVER_PATH, done, cancellable);
@@ -83,10 +121,13 @@ export class ServiceLockMonitor {
         this._createLoginSessionProxy = createLoginSessionProxy ?? ((path, cancellable, done) => {
             new LoginSessionProxy(Gio.DBus.system, LOGIN_NAME, path, done, cancellable);
         });
-        this._trustedScreenSaver = trustedScreenSaver ?? isTrustedLockerDesktop();
+        this._getNameOwner = getNameOwner ?? defaultGetNameOwner;
+        this._expectedLockers = authoritativeLockerNames(
+            desktop ?? (GLib.getenv('XDG_CURRENT_DESKTOP') ?? ''));
         this._locked = null;
         this._screenSaverActive = null;
-        this._logindState = 'pending';
+        this._lockerVerified = false;
+        this._logindState = null;
         this._proxy = null;
         this._signalId = 0;
         this._ownerId = 0;
@@ -116,7 +157,8 @@ export class ServiceLockMonitor {
         this._onChanged = onChanged;
         this._locked = null;
         this._screenSaverActive = null;
-        this._logindState = 'pending';
+        this._lockerVerified = false;
+        this._logindState = null;
         this._queryGeneration++;
         this._sessionGeneration++;
         const cancellable = new Gio.Cancellable();
@@ -127,13 +169,13 @@ export class ServiceLockMonitor {
                 return;
             if (error || !proxy) {
                 this._screenSaverActive = null;
+                this._lockerVerified = false;
                 this._recompute();
                 return;
             }
             this._proxy = proxy;
             this._signalId = proxy.connect('g-signal', (_p, _sender, signal, parameters) => {
                 if (signal === 'ActiveChanged') {
-                    this._queryGeneration++;
                     const [active] = parameters.deep_unpack();
                     this._screenSaverActive = !!active;
                     this._recompute();
@@ -147,7 +189,8 @@ export class ServiceLockMonitor {
             if (!this._started || cancellable !== this._cancellable)
                 return;
             if (error || !proxy) {
-                this._logindState = 'unavailable';
+                // Error opening logind must stay unknown (never silently grant unlock).
+                this._logindState = null;
                 this._recompute();
                 return;
             }
@@ -161,8 +204,10 @@ export class ServiceLockMonitor {
     _onOwnerChanged() {
         this._queryGeneration++;
         this._screenSaverActive = null;
+        this._lockerVerified = false;
         this._recompute();
-        if (!this._started || !this._proxy?.get_name_owner())
+        const owner = this._proxy?.get_name_owner();
+        if (!this._started || !owner)
             return;
         const generation = this._queryGeneration;
         this._proxy.GetActiveRemote((result, error) => {
@@ -176,6 +221,19 @@ export class ServiceLockMonitor {
             this._screenSaverActive = result[0];
             this._recompute();
         });
+
+        // Verify that the unique owner of org.freedesktop.ScreenSaver actually owns
+        // one of the desktop's authoritative locker names.
+        for (const busName of this._expectedLockers) {
+            this._getNameOwner(busName, this._cancellable, (authOwner, error) => {
+                if (!this._started || generation !== this._queryGeneration)
+                    return;
+                if (!error && authOwner && authOwner === owner) {
+                    this._lockerVerified = true;
+                    this._recompute();
+                }
+            });
+        }
     }
 
     _syncLoginSession() {
@@ -251,11 +309,9 @@ export class ServiceLockMonitor {
         // Affirmative lock evidence from either source always vetoes camera access.
         if (this._logindState === true || this._screenSaverActive === true)
             return true;
-        // Wait while logind discovery is pending or lost its owner/session.
-        if (this._logindState === 'pending' || this._logindState === null)
-            return null;
-        // Only a trusted desktop locker reporting inactive establishes unlocked state.
-        if (this._trustedScreenSaver && this._screenSaverActive === false)
+        // Unlock requires BOTH an authoritative locker verified by unique bus owner
+        // reporting inactive AND explicit logind LockedHint === false for this session.
+        if (this._lockerVerified && this._screenSaverActive === false && this._logindState === false)
             return false;
         return null;
     }
@@ -295,7 +351,8 @@ export class ServiceLockMonitor {
         this._userPropId = 0;
         this._userOwnerId = 0;
         this._screenSaverActive = null;
-        this._logindState = 'pending';
+        this._lockerVerified = false;
+        this._logindState = null;
         this._locked = null;
         this._onChanged = () => {};
     }
@@ -326,6 +383,7 @@ export function createServiceSession({
     probeCamera = probeCameraLux,
 } = {}) {
     let screen;
+    let running = false;
     const kb = keyboard ?? new KeyboardController({
         settings,
         backend: 'upower',
@@ -345,17 +403,42 @@ export function createServiceSession({
         backend,
         lockMonitor,
         start() {
+            if (running)
+                return;
+            running = true;
             lockMonitor.start(() => screen.onLockStateChanged());
             kb.enable();
             screen.start();
             backend.start(screen);
         },
         stop() {
+            if (!running)
+                return;
+            running = false;
             backend.stop();
             screen.stop();
             kb.disable();
             lockMonitor.stop();
         },
+    };
+}
+
+/**
+ * Create the production SIGTERM/SIGINT shutdown handler: stops the session
+ * (scheduling async capture teardown) and quits the main loop only after any
+ * active camera subprocess has exited and been reaped. Safe to call repeatedly.
+ */
+export function createShutdownHandler(session, loop, {onStopped = () => {}} = {}) {
+    let shuttingDown = false;
+    return () => {
+        if (shuttingDown)
+            return;
+        shuttingDown = true;
+        session.stop();
+        session.screen.whenCameraStopped(() => {
+            onStopped();
+            loop.quit();
+        });
     };
 }
 
@@ -395,11 +478,12 @@ if (Gio.File.new_for_uri(import.meta.url).get_path() === System.programPath) {
     const restoreAmbient = takeOverGnomeAmbient(settings);
     const session = createServiceSession({settings, backend: selectScreenBackend()});
     const loop = new GLib.MainLoop(null, false);
+    const requestShutdown = createShutdownHandler(session, loop);
 
     session.start();
     for (const signal of [15, 2]) { // SIGTERM, SIGINT
         GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal, () => {
-            loop.quit();
+            requestShutdown();
             return GLib.SOURCE_REMOVE;
         });
     }
