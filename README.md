@@ -81,7 +81,7 @@ Configure transitions, sensitivity, battery dimming, light source, keyboard beha
 ## Features
 
 ### Screen Brightness
-- **Smooth, natural fades:** Brightens quickly (~1 s wait) and dims gently (~3 s wait), stopping immediately if the light returns so passing shadows are ignored.
+- **Smooth, asymmetric response:** Brightens quickly (~0.3 s wait) when moving into brighter light and dims patiently (5 s wait + 10 s stability check) so passing shadows are ignored, stopping immediately if the light returns.
 - **Learns your preferences:** Adjust the slider or brightness keys while Auto is on and Lux Capacitor remembers your choice at that light level—keeping the curve monotone so brighter rooms never dim the screen.
 - **Battery-friendly:** Optional 15% dimming while unplugged (manual adjustments on battery are learned undimmed so plugging back in restores full brightness).
 - **Live curve graph:** See the default curve, your learned curve, the current room light ring, and delete individual learned points anytime.
@@ -93,7 +93,7 @@ Configure transitions, sensitivity, battery dimming, light source, keyboard beha
 
 ### Works Without a Light Sensor
 - **Sun position (automatic fallback):** Uses solar elevation from GNOME Night Light coordinates, your system time zone, or manual latitude/longitude.
-- **Webcam mode (opt-in, beta):** Periodically grabs a quick sample in a separate process using V4L2 exposure/gain metadata—automatically skipped while the screen is locked or the lid is closed.
+- **Webcam mode (opt-in, beta):** Periodically grabs a quick sample in a separate process using V4L2 exposure/gain metadata—never opens while the screen is locked, the lid is closed, or lock/lid state is unconfirmed, and cancels any active capture immediately on lock, lid close, or shutdown.
 
 ### Smart & Polite
 - **Lock screen safe:** Keeps working while locked so waking up in a dark room never blasts full brightness (Auto switches stay hidden until unlocked).
@@ -136,7 +136,7 @@ Open **Extensions → Lux Capacitor → Settings** on GNOME 50/51 (or `gnome-ext
 
 | Setting | Description | Default |
 | --- | --- | --- |
-| **Transition speed** | How fast brightness follows light: **Subtle** (~4 s / 7 s), **Normal** (~2 s / 3.5 s), **Fast** (~1 s / 2 s). | Normal |
+| **Transition speed** | How fast brightness follows light (brighten / dim): **Subtle** (~3 s / 7 s), **Normal** (~1.5 s / 3.5 s), **Fast** (~0.8 s / 2 s). | Normal |
 | **Light sensitivity** | How much light must change first: **Low** (~30%), **Normal** (~15%), **High** (~7%). | Normal |
 | **Minimum / Maximum brightness** | Bounds for Auto's default curve (0–100%). Manual preferences still apply outside them. | 0% / 100% |
 | **Slightly dim on battery** | Reduces Auto brightness to 85% while unplugged. | Off |
@@ -146,7 +146,7 @@ Open **Extensions → Lux Capacitor → Settings** on GNOME 50/51 (or `gnome-ext
 
 | Setting | Description | Default |
 | --- | --- | --- |
-| **Source** | **Auto** (light sensor if present, else sun position), **Ambient light sensor**, **Sun position**, or **Webcam (beta)**. | Auto |
+| **Source** | **Auto** (light sensor if present, else sun position), **Light sensor**, **Sun position**, or **Webcam (beta)**. | Auto |
 | **Webcam interval** | Minutes between brief webcam light samples in Webcam mode (1–30). | 5 minutes |
 | **Manual location** | Override automatic coordinates (GNOME Night Light or time zone) with manual latitude/longitude. | Off |
 
@@ -173,7 +173,7 @@ Open **Extensions → Lux Capacitor → Settings** on GNOME 50/51 (or `gnome-ext
 | Event | Behavior |
 | --- | --- |
 | **Login** | Loads the GNOME extension (GNOME 50/51) or starts `lux-capacitor.service` (other desktops). |
-| **Lock / Unlock** | Continues adjusting brightness while locked; hides Auto switches and skips webcam captures until unlocked. |
+| **Lock / Unlock** | Continues adjusting brightness while locked; hides Auto switches and cancels/blocks webcam captures until unlocked. |
 | **Lid closed (docked)** | Releases the light sensor and turns off keyboard backlight until reopened. |
 | **Suspend / Resume** | Sleep hook rebinds Framework's `i2c-FRMW0005:*` sensor (if present) and restarts `iio-sensor-proxy`. |
 | **Sensor crash** | Systemd drop-in restarts `iio-sensor-proxy` automatically (`Restart=on-failure`, 5 s delay). |
