@@ -351,7 +351,8 @@ export function buildPreferences(window, settings, {service = false, kde = false
 
     const screen = new Adw.PreferencesGroup({title: 'Screen'});
     screen.add(comboRow(settings, track, 'transition-speed', 'Transition speed',
-        'How quickly the screen follows the light', SPEEDS));
+        'Brighten / dim fade: Subtle ≈3 s / 7 s, Normal ≈1.5 s / 3.5 s, Fast ≈0.8 s / 2 s',
+        SPEEDS));
     screen.add(comboRow(settings, track, 'light-sensitivity', 'Light sensitivity',
         'How much the light must change first: Low ≈30%, Normal ≈15%, High ≈7%',
         SENSITIVITIES));

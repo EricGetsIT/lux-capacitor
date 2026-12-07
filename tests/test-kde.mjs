@@ -278,8 +278,12 @@ if (Gtk && Gtk.init_check()) {
                 w instanceof Adw.PreferencesGroup && w.title === 'Learned brightness');
             const rows = () => [...widgets(group)].filter(w => w instanceof Adw.ActionRow);
             const titles = () => rows().map(row => row.title).join();
-            assert([...widgets(group)].some(w => w instanceof Gtk.Label && w.has_css_class('dim-label') &&
-                w.label === 'No light sensor found'), 'missing status while waiting for a sensor');
+            const statusLabel = [...widgets(group)].find(w => w instanceof Gtk.Label && w.has_css_class('dim-label') &&
+                /^Sun estimate: \d+ lux → \d+%$/.test(w.label));
+            assert(statusLabel, 'missing sun estimate in auto mode');
+            settings.set_string('light-source', 'sensor');
+            assert(statusLabel.label === 'No light sensor found', 'missing status while waiting for a sensor');
+            settings.set_string('light-source', 'auto');
             assert(titles() === (kde ? emptyTitle : '10 lux,150 lux,500 lux'), 'wrong initial learned points');
             settings.set_string('anchors', JSON.stringify(points));
             settings.set_string('anchor-unit', 'vendor');
