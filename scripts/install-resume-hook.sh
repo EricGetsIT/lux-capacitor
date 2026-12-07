@@ -18,13 +18,13 @@ if [[ -e "$hook" ]]; then
     chmod -x "$backup"
 fi
 install -d -m 755 "$hook_dir"
-base=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-install -m 755 "$base/90-restart-iio-sensor-proxy" "$hook"
+base=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+install -m 755 "$base/systemd/90-restart-iio-sensor-proxy" "$hook"
 dropin=$system_dir/iio-sensor-proxy.service.d/50-lux-capacitor-restart.conf
-install -D -m 644 "$base/50-lux-capacitor-restart.conf" "$dropin"
+install -D -m 644 "$base/systemd/50-lux-capacitor-restart.conf" "$dropin"
 files=("$hook" "$dropin")
 if [[ -n $unit ]]; then
-    install -m 644 "$base/lux-capacitor-resume.service" "$unit"
+    install -m 644 "$base/systemd/lux-capacitor-resume.service" "$unit"
     files+=("$unit")
 fi
 if command -v restorecon >/dev/null; then restorecon "${files[@]}"; fi

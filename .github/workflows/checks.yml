@@ -35,7 +35,7 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           source /etc/os-release
-          source ./packages.sh
+          source ./scripts/packages.sh
           "${package_install[@]}" "${common[@]}" "${gnome[@]}" "${service[@]}"
       - name: Run regression checks
         run: bash tests/run.sh
@@ -50,12 +50,12 @@ jobs:
           printf '#!/bin/sh\necho "$*" >> "$SYSTEMCTL_LOG"\n' > "$stub/systemctl"
           chmod +x "$stub/systemctl"
           export SYSTEMCTL_LOG="$stub/systemctl.log"
-          PATH="$stub:$PATH" bash install-resume-hook.sh
+          PATH="$stub:$PATH" bash scripts/install-resume-hook.sh
           hook=/usr/lib/systemd/system-sleep/90-restart-iio-sensor-proxy
           dropin=/usr/lib/systemd/system/iio-sensor-proxy.service.d/50-lux-capacitor-restart.conf
           test -x "$hook"
-          cmp 90-restart-iio-sensor-proxy "$hook"
-          cmp 50-lux-capacitor-restart.conf "$dropin"
+          cmp systemd/90-restart-iio-sensor-proxy "$hook"
+          cmp systemd/50-lux-capacitor-restart.conf "$dropin"
           printf '%s\n' 'cat iio-sensor-proxy.service' 'daemon-reload' 'restart iio-sensor-proxy.service' 'is-active iio-sensor-proxy.service' | diff - "$SYSTEMCTL_LOG"
       - name: Fresh-install and upgrade checks in isolated settings
         run: runuser -u nobody -- python3 tests/test-install.py "$PWD/dist/Install-Lux-Capacitor.run"

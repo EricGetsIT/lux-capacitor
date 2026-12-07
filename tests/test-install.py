@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as directory:
         digest, name = line.split('  ', 1)
         assert hashlib.sha256((source / name).read_bytes()).hexdigest() == digest
     recovery = configparser.ConfigParser()
-    recovery.read(source / '50-lux-capacitor-restart.conf')
+    recovery.read(source / 'systemd/50-lux-capacitor-restart.conf')
     assert recovery.get('Service', 'Restart', fallback=None) == 'on-failure', 'Missing sensor crash recovery in installer'
     assert recovery.get('Service', 'RestartSec') == '5s', 'Missing delay between sensor restarts'
     commands = root / 'bin'
@@ -52,7 +52,7 @@ printf 'sudo %s\n' "$*" >> "$TEST_COMMAND_LOG"
 case "$1" in
     apt-get|dnf|pacman|zypper) exit 0 ;;
     rpm-ostree) exec "$@" ;;
-    bash) case "$2" in */install-resume-hook.sh) exit 0 ;; esac ;;
+    bash) case "$2" in */scripts/install-resume-hook.sh) exit 0 ;; esac ;;
     sh) exit 0 ;;
 esac
 echo 'Unexpected privileged command' >&2
@@ -110,7 +110,7 @@ earlier = Gio.Settings.new_full(schema_source.lookup('org.gnome.shell.extensions
     # Read each reference family's lists independently of the os-release supplied to the installer.
     def package_groups(distro_id):
         script = 'source "$1"; printf "%s\\n" "${common[*]}" "${gnome[*]}" "${service[*]}"'
-        return subprocess.check_output(['bash', '-ec', script, 'bash', str(source / 'packages.sh')],
+        return subprocess.check_output(['bash', '-ec', script, 'bash', str(source / 'scripts/packages.sh')],
                                        env=dict(env, ID=distro_id, ID_LIKE=''), text=True).splitlines()
 
     release = root / 'os-release'
@@ -146,7 +146,7 @@ earlier = Gio.Settings.new_full(schema_source.lookup('org.gnome.shell.extensions
     assert result.returncode == 0, result.stdout + result.stderr
     lines = log.read_text().splitlines()
     assert [line for line in lines if line.startswith('rpm ')] == [f'rpm -q {package}' for package in required]
-    assert [line for line in lines if line.startswith('sudo ')] == [f'sudo bash {source}/install-resume-hook.sh --atomic']
+    assert [line for line in lines if line.startswith('sudo ')] == [f'sudo bash {source}/scripts/install-resume-hook.sh --atomic']
     assert (atomic / 'data/lux-capacitor/schemas/gschemas.compiled').is_file()
     assert (atomic / 'config/systemd/user/lux-capacitor.service').is_file()
     assert (atomic / 'config/autostart/lux-capacitor-autostart.desktop').is_file()
@@ -162,8 +162,8 @@ earlier = Gio.Settings.new_full(schema_source.lookup('org.gnome.shell.extensions
     hook.parent.mkdir(parents=True)
     hook.write_text('previous hook\n')
     hook.chmod(0o755)
-    hook_installer = source / 'test-install-resume-hook.sh'
-    script = (source / 'install-resume-hook.sh').read_text()
+    hook_installer = source / 'scripts/test-install-resume-hook.sh'
+    script = (source / 'scripts/install-resume-hook.sh').read_text()
     hook_installer.write_text(script.replace('(( EUID != 0 ))', 'false')
                               .replace('/etc/', '"$TEST_ROOT"/etc/').replace('/usr/lib/', '"$TEST_ROOT"/usr/lib/'))
     for name in ('systemctl', 'restorecon'):
@@ -175,7 +175,7 @@ earlier = Gio.Settings.new_full(schema_source.lookup('org.gnome.shell.extensions
                    env=dict(env, PATH=f"{system_root}:{env['PATH']}", TEST_ROOT=str(system_root)))
     assert not (system_root / 'usr').exists()
     for path in (hook, unit, dropin):
-        assert path.read_bytes() == (source / path.name).read_bytes()
+        assert path.read_bytes() == (source / 'systemd' / path.name).read_bytes()
     assert os.access(hook, os.X_OK)
     backup, = hook.parent.glob(hook.name + '.backup-*')
     assert backup.read_text() == 'previous hook\n' and not os.access(backup, os.X_OK)

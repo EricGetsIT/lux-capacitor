@@ -50,7 +50,7 @@ fi
 unset ID ID_LIKE
 # Tests can point LUX_OS_RELEASE at a temporary os-release file.
 source "${LUX_OS_RELEASE:-/etc/os-release}"
-source "$base/packages.sh"
+source "$base/scripts/packages.sh"
 echo 'LUX CAPACITOR — guided installation'
 gnome_version=$(gnome-shell --version 2>/dev/null) || gnome_version=
 plasma_version=$(plasmashell --version 2>/dev/null) || plasma_version=
@@ -60,7 +60,7 @@ packages=("${common[@]}")
 install_service=false
 if [[ $gnome_version =~ GNOME\ Shell\ 5[01]([.]|$) ]]; then
     desktops=$gnome_version
-    setups+=(setup.sh)
+    setups+=(scripts/setup.sh)
     packages+=("${gnome[@]}")
 fi
 if [[ $plasma_version =~ ^plasmashell[[:space:]]+([0-9]+)\.([0-9]+)(\.|$) ]] &&
@@ -88,7 +88,7 @@ if [[ -z $desktops ]]; then
     fi
 fi
 if $install_service; then
-    setups+=(setup-service.sh)
+    setups+=(scripts/setup-service.sh)
     packages+=("${service[@]}")
 fi
 if [[ -z $desktops ]]; then

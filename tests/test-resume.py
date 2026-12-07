@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as directory:
     systemctl.write_text('#!/bin/sh\necho "$*" >> "$CALLS"\n[ "$1" != "$FAIL_COMMAND" ]\n')
     systemctl.chmod(0o755)
     hook = root / 'hook'
-    source = Path('90-restart-iio-sensor-proxy').read_text()
+    source = Path('systemd/90-restart-iio-sensor-proxy').read_text()
     # Redirect the two absolute system paths before executing any part of the hook.
     assert source.count('/sys/bus/i2c/drivers/i2c_hid_acpi') == 1
     assert '/usr/bin/systemctl' in source

@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 if (( EUID == 0 )); then
-    echo 'Run ./setup-service.sh as your normal desktop user. It requests sudo for the sleep hook.' >&2
+    echo 'Run ./scripts/setup-service.sh as your normal desktop user. It requests sudo for the sleep hook.' >&2
     exit 1
 fi
 for tool in gjs glib-compile-schemas; do
     command -v "$tool" >/dev/null || { echo "Required tool is missing: $tool" >&2; exit 1; }
 done
 
-base=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+base=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 source_dir="$base/lux-capacitor@extensions"
 share="${XDG_DATA_HOME:-$HOME/.local/share}"
 config="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -57,7 +57,7 @@ Path(sys.argv[2]).write_text(template.replace('@DAEMON_SCRIPT@', escaped))
 PY
 
 # A cancelled sudo prompt must leave the previous installation running.
-sudo bash "$base/install-resume-hook.sh" "$@"
+sudo bash "$base/scripts/install-resume-hook.sh" "$@"
 save=
 if [[ -e $target || -e $unit || -e $desktop || -e $autostart ]]; then
     mkdir -p "$save_root"

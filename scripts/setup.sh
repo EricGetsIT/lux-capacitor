@@ -5,7 +5,7 @@ if (( EUID == 0 )); then
     echo 'Run ./install.sh as your normal desktop user; it requests sudo for the system hook.' >&2
     exit 1
 fi
-base=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+base=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 uuid=lux-capacitor@extensions
 # Earlier releases used these extension IDs (up to 0.1.2, then 0.1.3 to
 # 0.2.1). Upgrades remove them so two brightness controllers never run at
@@ -26,7 +26,7 @@ for name in ['org.gnome.shell', 'org.gnome.settings-daemon.plugins.media-keys']:
 PY
 # Install the privileged component first; do not leave a partial extension install
 # when the administrator authentication is cancelled.
-sudo bash "$base/install-resume-hook.sh" "$@"
+sudo bash "$base/scripts/install-resume-hook.sh" "$@"
 target="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$uuid"
 state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 save_root="$state_home/lux-capacitor"
