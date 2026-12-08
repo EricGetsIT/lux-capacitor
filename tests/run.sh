@@ -31,6 +31,7 @@ Path('tests/extension-fixture.mjs').write_text(source)
 PY
 # GJS logs uncaught main-loop callback exceptions as GLib criticals.
 export G_DEBUG="${G_DEBUG:+$G_DEBUG,}fatal-criticals"
+export LUX_LIVE_READING_PATH="$temporary/live-reading.json"
 gjs -m tests/test-model.mjs
 gjs -m tests/test-keyboard.mjs
 

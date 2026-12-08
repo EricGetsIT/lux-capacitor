@@ -80,6 +80,7 @@
         <choice value="sensor"/>
         <choice value="sun"/>
         <choice value="camera"/>
+        <choice value="hybrid"/>
       </choices>
       <default>'auto'</default>
       <summary>Source used to estimate ambient light when a sensor is absent or overridden</summary>

@@ -8,7 +8,8 @@ const COLOR_SCHEMA = 'org.gnome.settings-daemon.plugins.color';
 
 /** Resolve the effective light source given the user setting and hardware presence. */
 export function resolveLightSource(configured, hasSensor) {
-    if (configured === 'sensor' || configured === 'sun' || configured === 'camera')
+    if (configured === 'sensor' || configured === 'sun' ||
+        configured === 'camera' || configured === 'hybrid')
         return configured;
     return hasSensor ? 'sensor' : 'sun';
 }
@@ -178,12 +179,13 @@ export function estimateCameraLux({meanLuma, exposureUs = null, gain = 1}) {
 }
 
 const DEFAULT_CAPTURE_COMMAND = [
-    'gst-launch-1.0', '-q', 'v4l2src', 'num-buffers=5', '!',
+    'gst-launch-1.0', '-q', 'v4l2src', 'num-buffers=10', '!',
     'videoconvert', '!', 'videoscale', '!',
     'video/x-raw,format=GRAY8,width=64,height=48', '!', 'fdsink',
 ];
 
 const FRAME_BYTES = 64 * 48; // 3072 bytes for GRAY8 64x48
+const AVERAGE_FRAMES = 3;
 const CAPTURE_TIMEOUT_MS = 8_000;
 const V4L2_TIMEOUT_MS = 2_000;
 
@@ -381,11 +383,13 @@ export function probeCameraLux(callback, {
             callback(null);
             return;
         }
+        const frameCount = Math.min(AVERAGE_FRAMES, Math.floor(raw.length / FRAME_BYTES));
+        const sampleBytes = frameCount * FRAME_BYTES;
         let sum = 0;
-        const start = raw.length - FRAME_BYTES;
+        const start = raw.length - sampleBytes;
         for (let i = start; i < raw.length; i++)
             sum += raw[i];
-        const data = {meanLuma: sum / FRAME_BYTES};
+        const data = {meanLuma: sum / sampleBytes};
 
         if (!resolvedV4l2) {
             notifyStopped();
@@ -420,4 +424,169 @@ export function probeCameraLux(callback, {
         },
         whenStopped,
     };
+}
+
+const VALID_SOURCES = new Set(['sensor', 'sun', 'camera', 'hybrid']);
+
+/**
+ * Anchor ambient lux to the latest webcam sample while gliding smoothly with
+ * sunrise/sunset changes between camera captures.
+ */
+export function combineHybridLux({cameraLux, sunLuxAtSample, currentSunLux, sunWeight = 0.7}) {
+    if (!Number.isFinite(cameraLux) || cameraLux < 0)
+        return Number.isFinite(currentSunLux) && currentSunLux >= 0 ? currentSunLux : 0;
+    const baseSun = Number.isFinite(sunLuxAtSample) && sunLuxAtSample >= 0 ? sunLuxAtSample : 0;
+    const nowSun = Number.isFinite(currentSunLux) && currentSunLux >= 0 ? currentSunLux : baseSun;
+    const sunDelta = Math.log1p(nowSun) - Math.log1p(baseSun);
+    const combinedLog = Math.max(0, Math.log1p(cameraLux) + sunDelta * sunWeight);
+    return Math.min(2000, Math.round(Math.expm1(combinedLog) * 10) / 10);
+}
+
+/** Path to the RAM-backed runtime file sharing the controller's latest light reading. */
+export function liveReadingPath() {
+    const override = GLib.getenv('LUX_LIVE_READING_PATH');
+    if (override)
+        return override;
+    return GLib.build_filenamev([GLib.get_user_runtime_dir(), 'lux-capacitor', 'live-reading.json']);
+}
+
+/** Atomically publish the controller's latest reading (or clear it when null). */
+export function writeLiveReading(reading, path = liveReadingPath()) {
+    try {
+        if (reading === null) {
+            GLib.unlink(path);
+            return;
+        }
+        if (!VALID_SOURCES.has(reading.source) || !Number.isFinite(reading.lux) || reading.lux < 0)
+            return;
+        const dir = GLib.path_get_dirname(path);
+        GLib.mkdir_with_parents(dir, 0o700);
+        const payload = JSON.stringify({
+            source: reading.source,
+            lux: reading.lux,
+            timestamp: Number.isFinite(reading.timestamp) ? reading.timestamp : Date.now(),
+        });
+        GLib.file_set_contents(path, payload);
+    } catch {
+        // Runtime dir unavailable; never interfere with brightness control.
+    }
+}
+
+/** Read the controller's latest published reading, or null if absent/invalid. */
+export function readLiveReading(path = liveReadingPath()) {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(path);
+        if (!ok)
+            return null;
+        const parsed = JSON.parse(new TextDecoder().decode(bytes));
+        if (!parsed || !VALID_SOURCES.has(parsed.source) ||
+            !Number.isFinite(parsed.lux) || parsed.lux < 0)
+            return null;
+        return {
+            source: parsed.source,
+            lux: parsed.lux,
+            timestamp: Number.isFinite(parsed.timestamp) ? parsed.timestamp : 0,
+        };
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Resolve the light reading and scale the Settings graph should display
+ * for the active light source.
+ */
+export function resolveGraphReading({
+    configured = 'auto',
+    sensorLux = null,
+    liveReading = null,
+    now = new Date(),
+    settings = null,
+} = {}) {
+    const hasSensor = sensorLux !== null || liveReading?.source === 'sensor';
+    const active = resolveLightSource(configured, hasSensor);
+    if (active === 'sensor') {
+        const lux = sensorLux !== null ? sensorLux
+            : (liveReading?.source === 'sensor' ? liveReading.lux : null);
+        return {active, mode: 'sensor', lux, maxLux: 2000, elevation: null, timestamp: null};
+    }
+    if (active === 'camera') {
+        if (liveReading?.source === 'camera') {
+            return {
+                active,
+                mode: 'camera',
+                lux: liveReading.lux,
+                maxLux: 2000,
+                elevation: null,
+                timestamp: liveReading.timestamp,
+            };
+        }
+        if (active === 'hybrid') {
+        const loc = detectLocation({settings});
+        const elevation = sunElevation(now, loc.latitude, loc.longitude);
+        if (liveReading?.source === 'hybrid') {
+            return {
+                active,
+                mode: 'hybrid',
+                lux: liveReading.lux,
+                maxLux: 2000,
+                elevation,
+                timestamp: liveReading.timestamp,
+            };
+        }
+        const lux = liveReading?.source === 'sun'
+            ? liveReading.lux
+            : sunElevationToLux(elevation);
+        return {
+            active,
+            mode: 'hybrid-fallback',
+            lux,
+            maxLux: 1000,
+            elevation,
+            timestamp: liveReading?.timestamp ?? null,
+        };
+    }
+    const loc = detectLocation({settings});
+        const elevation = sunElevation(now, loc.latitude, loc.longitude);
+        const lux = liveReading?.source === 'sun'
+            ? liveReading.lux
+            : sunElevationToLux(elevation);
+        return {
+            active,
+            mode: 'camera-fallback',
+            lux,
+            maxLux: 1000,
+            elevation,
+            timestamp: liveReading?.timestamp ?? null,
+        };
+    }
+    if (active === 'hybrid') {
+        const loc = detectLocation({settings});
+        const elevation = sunElevation(now, loc.latitude, loc.longitude);
+        if (liveReading?.source === 'hybrid') {
+            return {
+                active,
+                mode: 'hybrid',
+                lux: liveReading.lux,
+                maxLux: 2000,
+                elevation,
+                timestamp: liveReading.timestamp,
+            };
+        }
+        const lux = liveReading?.source === 'sun'
+            ? liveReading.lux
+            : sunElevationToLux(elevation);
+        return {
+            active,
+            mode: 'hybrid-fallback',
+            lux,
+            maxLux: 1000,
+            elevation,
+            timestamp: liveReading?.timestamp ?? null,
+        };
+    }
+    const loc = detectLocation({settings});
+    const elevation = sunElevation(now, loc.latitude, loc.longitude);
+    const lux = sunElevationToLux(elevation);
+    return {active: 'sun', mode: 'sun', lux, maxLux: 1000, elevation, timestamp: null};
 }

@@ -16,6 +16,9 @@ export const SLOW_WINDOW_US = 10_000_000;
 export const BRIGHTEN_DELAY_US = 300_000;
 export const DIM_DELAY_US = 5_000_000;
 export const DIM_DEADBAND_SCALE = 1.5;
+// Webcam auto-exposure is noisier and sampled minutes apart, so use a wider deadband and gentler fade.
+export const CAMERA_DEADBAND_SCALE = 2;
+export const CAMERA_FADE_SCALE = 2.5;
 const MERGE_LOG_DISTANCE = Math.log(1.3);
 const PREFERENCE_RADIUS = 1.5;
 // Preferences closer than this (about 20x lux) must agree on direction.
@@ -319,28 +322,28 @@ export class AmbientLightFilter {
         return mean === last.log ? last.lux : Math.min(Number.MAX_VALUE, Math.expm1(mean));
     }
 
-    _directionOf(delta, sensitivity) {
-        const band = LUX_DEADBANDS[sensitivity] ?? LUX_DEADBANDS.normal;
+    _directionOf(delta, sensitivity, deadbandScale = 1) {
+        const band = (LUX_DEADBANDS[sensitivity] ?? LUX_DEADBANDS.normal) * deadbandScale;
         if (delta >= band)
             return 1;
         return delta <= -DIM_DEADBAND_SCALE * band ? -1 : 0;
     }
 
     /** Which side of the target the newest reading is on: 1 brighter, -1 darker, 0 inside the dead band. */
-    latestDirection(targetLux, sensitivity) {
-        return this._directionOf(this.samples.at(-1).log - logLux(targetLux), sensitivity);
+    latestDirection(targetLux, sensitivity, deadbandScale = 1) {
+        return this._directionOf(this.samples.at(-1).log - logLux(targetLux), sensitivity, deadbandScale);
     }
 
-    evaluate(targetLux, sensitivity, now) {
+    evaluate(targetLux, sensitivity, now, deadbandScale = 1) {
         this._prune(now);
         const fast = this._meanLog(now, FAST_WINDOW_US);
         const slow = this._meanLog(now, SLOW_WINDOW_US);
-        const directionOf = delta => this._directionOf(delta, sensitivity);
+        const directionOf = delta => this._directionOf(delta, sensitivity, deadbandScale);
         let target = logLux(targetLux);
         const fastDirection = directionOf(fast - target);
         // Brightening uses fast + latest agreement for snappy dim -> bright response;
         // dimming also requires the 10 s slow average so passing shadows never dim.
-        const latestMatch = this.latestDirection(targetLux, sensitivity) === fastDirection;
+        const latestMatch = this.latestDirection(targetLux, sensitivity, deadbandScale) === fastDirection;
         const agree = fastDirection > 0
             ? latestMatch
             : (directionOf(slow - target) === fastDirection && latestMatch);
@@ -394,11 +397,12 @@ export function lightnessToBrightness(lightness) {
     return lightness <= 8 ? lightness / CIE_SLOPE : ((lightness + 16) / 116) ** 3;
 }
 
-export function screenFadeRate(from, target, speed) {
+export function screenFadeRate(from, target, speed, scale = 1) {
     const distance = Math.abs(target - from);
     if (distance <= BRIGHTNESS_EPSILON)
         return 0;
-    const settleTime = transitionTime(target > from, speed) * Math.log(distance / BRIGHTNESS_EPSILON);
+    const settleTime = transitionTime(target > from, speed) * scale *
+        Math.log(distance / BRIGHTNESS_EPSILON);
     const end = brightnessToLightness(target);
     const near = brightnessToLightness(target + Math.sign(from - target) * BRIGHTNESS_EPSILON);
     const fraction = Math.abs((near - end) / (brightnessToLightness(from) - end));

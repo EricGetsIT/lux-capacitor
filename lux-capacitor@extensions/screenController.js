@@ -6,6 +6,8 @@ import {
     AmbientLightFilter,
     BATTERY_DIM_FACTOR,
     BRIGHTNESS_EPSILON,
+    CAMERA_DEADBAND_SCALE,
+    CAMERA_FADE_SCALE,
     advanceScreenBrightness,
     normalizeLightReading,
     parseAnchors,
@@ -15,11 +17,13 @@ import {
 } from './brightnessModel.js';
 import {removeSource} from './keyboardController.js';
 import {
+    combineHybridLux,
     detectLocation,
     probeCameraLux,
     resolveLightSource,
     sunElevation,
     sunElevationToLux,
+    writeLiveReading,
 } from './lightSource.js';
 export {BRIGHTNESS_EPSILON};
 
@@ -85,6 +89,7 @@ export class ScreenController {
         onStateChanged = () => {},
         getLockState = () => null,
         probeCamera = probeCameraLux,
+        publishReading = writeLiveReading,
     }) {
         this._settings = settings;
         this._backend = backend;
@@ -92,6 +97,7 @@ export class ScreenController {
         this._onStateChanged = onStateChanged;
         this._getLockState = getLockState;
         this._probeCamera = probeCamera;
+        this._publishReading = publishReading;
         this._destroyed = true;
         this._sensorGeneration = 0;
         this._cameraProbeGeneration = 0;
@@ -126,6 +132,8 @@ export class ScreenController {
         this._claimRetryId = 0;
         this._sensorSettleId = 0;
         this._fallbackTimerId = 0;
+        this._hybridSunTimerId = 0;
+        this._hybridAnchor = null;
         this._fallbackMode = null;
         this._cameraProbe = null;
         this._cameraPendingStart = false;
@@ -175,6 +183,7 @@ export class ScreenController {
         this._stopFallbackSource();
         this._releaseSensor();
         this._resetSensorState();
+        this._publishReading(null);
         this._cancellable?.cancel();
 
         if (this._sensor) {
@@ -252,7 +261,7 @@ export class ScreenController {
             } else if (!this._lidClosed && this._lux !== null) {
                 const active = this._activeLightSource();
                 const matches = this._luxSource === active ||
-                    (active === 'camera' && !this._cameraEligible() && this._luxSource === 'sun');
+                    ((active === 'camera' || active === 'hybrid') && !this._cameraEligible() && this._luxSource === 'sun');
                 // Join an existing fallback source immediately with its most recent eligible reading.
                 if (matches)
                     this._screenReading(this._lux, GLib.get_monotonic_time());
@@ -314,10 +323,15 @@ export class ScreenController {
         return resolveLightSource(this._configuredLightSource(), hasSensor);
     }
 
+    _usesCamera() {
+        const configured = this._configuredLightSource();
+        return configured === 'camera' || configured === 'hybrid';
+    }
+
     _cameraEligible() {
         if (this._destroyed)
             return false;
-        if (this._configuredLightSource() !== 'camera')
+        if (!this._usesCamera())
             return false;
         if (!this._autoEnabled && !this._keyboard?.autoEnabled)
             return false;
@@ -329,13 +343,15 @@ export class ScreenController {
     _onCameraEligibilityChanged() {
         if (this._destroyed)
             return;
-        if (this._configuredLightSource() !== 'camera') {
+        if (!this._usesCamera()) {
             this._cancelCameraProbe();
+            this._hybridAnchor = null;
             this._cameraSampledWhileEligible = false;
             return;
         }
         if (!this._cameraEligible()) {
             this._cancelCameraProbe();
+            this._hybridAnchor = null;
             this._cameraSampledWhileEligible = false;
             if (!this._lidClosed && (this._autoEnabled || !!this._keyboard?.autoEnabled))
                 this._sampleSun();
@@ -356,7 +372,7 @@ export class ScreenController {
 
     _sensorDesired() {
         const source = this._configuredLightSource();
-        if (source === 'sun' || source === 'camera')
+        if (source === 'sun' || source === 'camera' || source === 'hybrid')
             return false;
         return !this._lidClosed && (this._autoEnabled || !!this._keyboard?.autoEnabled);
     }
@@ -393,15 +409,16 @@ export class ScreenController {
                 this._sampleSun();
                 return GLib.SOURCE_CONTINUE;
             });
-        } else if (active === 'camera') {
+        } else if (active === 'camera' || active === 'hybrid') {
             let minutes = 5;
             try {
                 minutes = Math.max(1, Math.min(30, this._settings.get_int('camera-interval-minutes')));
             } catch {
                 // Default 5 minutes in minimal test settings mocks.
             }
-            const modeKey = `camera:${minutes}`;
-            if (this._fallbackMode === modeKey && this._fallbackTimerId)
+            const modeKey = `${active}:${minutes}`;
+            if (this._fallbackMode === modeKey && this._fallbackTimerId &&
+                !(active === 'hybrid' && configChanged))
                 return;
             this._stopFallbackSource();
             this._fallbackMode = modeKey;
@@ -410,6 +427,12 @@ export class ScreenController {
                 this._sampleCamera();
                 return GLib.SOURCE_CONTINUE;
             });
+            if (active === 'hybrid') {
+                this._hybridSunTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => {
+                    this._sampleHybridSun();
+                    return GLib.SOURCE_CONTINUE;
+                });
+            }
         }
     }
 
@@ -442,12 +465,14 @@ export class ScreenController {
 
     _stopFallbackSource() {
         const hadFallback = this._fallbackMode !== null || this._fallbackTimerId !== 0 ||
-            this._cameraProbe !== null;
+            this._hybridSunTimerId !== 0 || this._cameraProbe !== null;
         this._fallbackTimerId = removeSource(this._fallbackTimerId);
+        this._hybridSunTimerId = removeSource(this._hybridSunTimerId);
+        this._hybridAnchor = null;
         this._fallbackMode = null;
         this._cancelCameraProbe();
         this._cameraSampledWhileEligible = false;
-        if (hadFallback && (this._luxSource === 'sun' || this._luxSource === 'camera')) {
+        if (hadFallback && (this._luxSource === 'sun' || this._luxSource === 'camera' || this._luxSource === 'hybrid')) {
             this._lux = null;
             this._luxSource = null;
             this._resetLuxFilter();
@@ -455,17 +480,34 @@ export class ScreenController {
         }
     }
 
+    _currentSunLux() {
+        const loc = detectLocation({settings: this._settings});
+        return sunElevationToLux(sunElevation(new Date(), loc.latitude, loc.longitude));
+    }
+
     _sampleSun() {
         if (this._destroyed || this._lidClosed)
             return;
-        const loc = detectLocation({settings: this._settings});
-        const lux = sunElevationToLux(sunElevation(new Date(), loc.latitude, loc.longitude));
-        this._applyReading(lux, 'lux', GLib.get_monotonic_time(), 'sun');
+        this._applyReading(this._currentSunLux(), 'lux', GLib.get_monotonic_time(), 'sun');
+    }
+
+    _sampleHybridSun() {
+        if (this._destroyed || this._lidClosed || this._configuredLightSource() !== 'hybrid')
+            return;
+        if (!this._hybridAnchor || !this._cameraEligible()) {
+            if (this._autoEnabled || !!this._keyboard?.autoEnabled)
+                this._sampleSun();
+            return;
+        }
+        const currentSunLux = this._currentSunLux();
+        const lux = combineHybridLux({...this._hybridAnchor, currentSunLux});
+        this._applyReading(lux, 'lux', GLib.get_monotonic_time(), 'hybrid');
     }
 
     _sampleCamera() {
         if (!this._cameraEligible()) {
             this._cancelCameraProbe();
+            this._hybridAnchor = null;
             this._cameraSampledWhileEligible = false;
             if (!this._destroyed && !this._lidClosed && (this._autoEnabled || !!this._keyboard?.autoEnabled))
                 this._sampleSun();
@@ -490,10 +532,19 @@ export class ScreenController {
             this._cameraProbe = null;
             if (!this._cameraEligible())
                 return;
-            if (lux !== null)
-                this._applyReading(lux, 'lux', GLib.get_monotonic_time(), 'camera');
-            else
+            if (lux !== null) {
+                if (this._configuredLightSource() === 'hybrid') {
+                    const currentSunLux = this._currentSunLux();
+                    this._hybridAnchor = {cameraLux: lux, sunLuxAtSample: currentSunLux};
+                    const combined = combineHybridLux({...this._hybridAnchor, currentSunLux});
+                    this._applyReading(combined, 'lux', GLib.get_monotonic_time(), 'hybrid');
+                } else {
+                    this._applyReading(lux, 'lux', GLib.get_monotonic_time(), 'camera');
+                }
+            } else {
+                this._hybridAnchor = null;
                 this._sampleSun();
+            }
         });
     }
 
@@ -831,6 +882,7 @@ export class ScreenController {
         this._unit = unit;
         this._lux = lux;
         this._luxSource = source;
+        this._publishReading({source, lux, timestamp: Date.now()});
         if (this._autoEnabled)
             this._screenReading(lux, now);
         this._keyboard?.onSensorLevel(lux);
@@ -844,9 +896,11 @@ export class ScreenController {
             return;
         }
         // Light going the other way stops a running fade where it is; the waits decide what comes next.
+        const isCameraDriven = this._luxSource === 'camera' || this._luxSource === 'hybrid';
+        const deadbandScale = isCameraDriven ? CAMERA_DEADBAND_SCALE : 1;
         if (this._timerId && this._level !== null && this._target !== null) {
             const fading = Math.sign(this._target - this._level);
-            const light = this._luxFilter.latestDirection(this._targetLux, this._sensitivity);
+            const light = this._luxFilter.latestDirection(this._targetLux, this._sensitivity, deadbandScale);
             if (light && fading && light !== fading) {
                 this._target = this._level;
                 this._stopTimer();
@@ -856,7 +910,10 @@ export class ScreenController {
     }
 
     _evaluateLux(now) {
-        const {retarget, pending} = this._luxFilter.evaluate(this._targetLux, this._sensitivity, now);
+        const isCameraDriven = this._luxSource === 'camera' || this._luxSource === 'hybrid';
+        const deadbandScale = isCameraDriven ? CAMERA_DEADBAND_SCALE : 1;
+        const {retarget, pending} = this._luxFilter.evaluate(
+            this._targetLux, this._sensitivity, now, deadbandScale);
         if (retarget !== null)
             this._retarget(retarget);
         if (!pending) {
@@ -916,7 +973,9 @@ export class ScreenController {
             this._velocity = 0;
             this._fadeRate = null;
         }
-        this._fadeRate ??= screenFadeRate(this._level, this._target, this._speed);
+        const isCameraDriven = this._luxSource === 'camera' || this._luxSource === 'hybrid';
+        const fadeScale = isCameraDriven ? CAMERA_FADE_SCALE : 1;
+        this._fadeRate ??= screenFadeRate(this._level, this._target, this._speed, fadeScale);
         const next = advanceScreenBrightness(this._level, this._target, this._velocity, this._fadeRate, dt);
         const done = Math.abs(next.level - this._target) <= BRIGHTNESS_EPSILON;
         this._level = done ? this._target : next.level;

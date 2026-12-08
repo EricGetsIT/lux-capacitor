@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import Adw from 'gi://Adw';
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
 
 import {
     limitedCurve, normalizeLightReading, parseAnchors, preferredBrightness, removePreference,
 } from './brightnessModel.js';
 import {
-    detectLocation, resolveLightSource, sunElevation, sunElevationToLux,
+    detectLocation, liveReadingPath, readLiveReading, resolveGraphReading,
 } from './lightSource.js';
 
 const SPEEDS = [['subtle', 'Subtle'], ['normal', 'Normal'], ['fast', 'Fast']];
@@ -17,6 +18,7 @@ const LIGHT_SOURCES = [
     ['sensor', 'Light sensor'],
     ['sun', 'Sun position'],
     ['camera', 'Webcam (beta)'],
+    ['hybrid', 'Hybrid (Webcam + Sun)'],
 ];
 const IDLE_TIMEOUTS = [[0, 'Off'], [5, '5 seconds'], [10, '10 seconds'],
     [30, '30 seconds'], [60, '1 minute'], [300, '5 minutes']];
@@ -148,35 +150,71 @@ function watchLight(window, track, onLux) {
         });
 }
 
+function watchLiveReading(window, track, onReading) {
+    const path = liveReadingPath();
+    const file = Gio.File.new_for_path(path);
+    const cancellable = new Gio.Cancellable();
+    let monitor = null;
+    const emit = () => onReading(readLiveReading(path));
+
+    try {
+        monitor = file.monitor_file(Gio.FileMonitorFlags.NONE, cancellable);
+        track(monitor, 'changed', (_mon, _file, _other, event) => {
+            if (event === Gio.FileMonitorEvent.CHANGES_DONE_HINT ||
+                event === Gio.FileMonitorEvent.CREATED ||
+                event === Gio.FileMonitorEvent.DELETED ||
+                event === Gio.FileMonitorEvent.MOVED_IN)
+                emit();
+        });
+    } catch {
+        // Fall back to periodic refresh if file monitoring is unavailable.
+    }
+
+    const timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 15, () => {
+        emit();
+        return GLib.SOURCE_CONTINUE;
+    });
+    track(window, 'close-request', () => {
+        GLib.source_remove(timerId);
+        monitor?.cancel();
+        cancellable.cancel();
+        return false;
+    });
+    emit();
+}
+
 function curveGraph(window, settings, track) {
     const area = new Gtk.DrawingArea({content_height: 180, hexpand: true,
         margin_top: 12, margin_bottom: 12, margin_start: 12, margin_end: 12});
     const nowLabel = new Gtk.Label({css_classes: ['dim-label'], margin_bottom: 12});
     let sensorLux = null;
+    let liveReading = null;
     let currentLux = null;
     let currentBrightness = null;
+    let graphBaseMaxLux = GRAPH_MAX_LUX;
     let anchors;
     let limits;
     const refresh = () => {
         const configured = settings.get_string('light-source');
-        const active = resolveLightSource(configured, sensorLux !== null);
-        if (active === 'sensor') {
-            currentLux = sensorLux;
-        } else if (active === 'sun' || active === 'camera') {
-            const loc = detectLocation({settings});
-            currentLux = sunElevationToLux(sunElevation(new Date(), loc.latitude, loc.longitude));
-        } else {
-            currentLux = null;
-        }
+        const state = resolveGraphReading({configured, sensorLux, liveReading, settings});
+        currentLux = state.lux;
+        graphBaseMaxLux = state.maxLux;
         currentBrightness = currentLux === null ? null : preferredBrightness(currentLux, anchors, limits);
+        const pct = currentBrightness === null ? null : Math.round(currentBrightness * 100);
         if (currentLux === null) {
             nowLabel.label = 'No light sensor found';
-        } else if (active === 'sun') {
-            nowLabel.label = `Sun estimate: ${Math.round(currentLux)} lux → ${Math.round(currentBrightness * 100)}%`;
-        } else if (active === 'camera') {
-            nowLabel.label = `Camera mode (sun fallback: ${Math.round(currentLux)} lux → ${Math.round(currentBrightness * 100)}%)`;
+        } else if (state.mode === 'sun') {
+            nowLabel.label = `Sun position (${Math.round(state.elevation)}°): ${Math.round(currentLux)} lux → ${pct}%`;
+        } else if (state.mode === 'camera') {
+            nowLabel.label = `Webcam: ${Math.round(currentLux)} lux → ${pct}%`;
+        } else if (state.mode === 'camera-fallback') {
+            nowLabel.label = `Webcam (sun fallback): ${Math.round(currentLux)} lux → ${pct}%`;
+        } else if (state.mode === 'hybrid') {
+            nowLabel.label = `Hybrid (Webcam + Sun ${Math.round(state.elevation)}°): ${Math.round(currentLux)} lux → ${pct}%`;
+        } else if (state.mode === 'hybrid-fallback') {
+            nowLabel.label = `Hybrid (sun fallback, ${Math.round(state.elevation)}°): ${Math.round(currentLux)} lux → ${pct}%`;
         } else {
-            nowLabel.label = `Now: ${Math.round(currentLux)} lux → ${Math.round(currentBrightness * 100)}%`;
+            nowLabel.label = `Light sensor: ${Math.round(currentLux)} lux → ${pct}%`;
         }
         area.queue_draw();
     };
@@ -201,6 +239,10 @@ function curveGraph(window, settings, track) {
             refresh();
         }
     });
+    watchLiveReading(window, track, reading => {
+        liveReading = reading;
+        refresh();
+    });
 
     area.set_draw_func((_area, cr, fullWidth, fullHeight) => {
         // Leave room for the percentage labels and the ring at the plot edges.
@@ -208,7 +250,7 @@ function curveGraph(window, settings, track) {
         const pad = 8;
         const width = fullWidth - left - pad;
         const height = fullHeight - 2 * pad;
-        const maxLux = Math.max(GRAPH_MAX_LUX, currentLux ?? 0, ...anchors.map(a => a.lux));
+        const maxLux = Math.max(graphBaseMaxLux, currentLux ?? 0, ...anchors.map(a => a.lux));
         const logMax = Math.log1p(maxLux);
         const toX = lux => Math.log1p(lux) / logMax * width;
         cr.translate(left, pad);
@@ -421,7 +463,8 @@ export function buildPreferences(window, settings, {service = false, kde = false
             : `Auto (${loc.source === 'timezone' ? loc.timezone : loc.source}: ${loc.latitude.toFixed(1)}°, ${loc.longitude.toFixed(1)}°)`;
         latRow.visible = isManual;
         lonRow.visible = isManual;
-        camInterval.visible = settings.get_string('light-source') === 'camera';
+        const source = settings.get_string('light-source');
+        camInterval.visible = source === 'camera' || source === 'hybrid';
     };
     syncLocationUI();
     for (const key of ['light-source', 'use-manual-location', 'manual-latitude', 'manual-longitude'])

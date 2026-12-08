@@ -21,12 +21,22 @@ import {
 import {isUserChange, KdeScreenBackend} from '../lux-capacitor@extensions/kdeScreenBackend.js';
 import {KeyboardController, discoverKeyboardBacklight} from '../lux-capacitor@extensions/keyboardController.js';
 import {
+    AmbientLightFilter,
+    CAMERA_DEADBAND_SCALE,
+    CAMERA_FADE_SCALE,
+    screenFadeRate,
+} from '../lux-capacitor@extensions/brightnessModel.js';
+import {
+    combineHybridLux,
     estimateCameraLux,
     parseZone1970Coordinates,
     probeCameraLux,
+    readLiveReading,
+    resolveGraphReading,
     resolveLightSource,
     sunElevation,
     sunElevationToLux,
+    writeLiveReading,
 } from '../lux-capacitor@extensions/lightSource.js';
 import {ScreenController} from '../lux-capacitor@extensions/screenController.js';
 
@@ -1479,4 +1489,237 @@ test('Daemon shutdown handler keeps main loop dispatching until delayed capture 
         assert(events2.join() === 'stopped,loop-exited' && elapsedMs < 200,
             `no-probe shutdown failed or was slow: ${events2.join()} (${elapsedMs} ms)`);
     });
+});
+
+test('Live reading persistence and source-aware graph resolution', () => {
+    withTempDir(dir => {
+        const path = `${dir}/nested/live-reading.json`;
+        assert(readLiveReading(path) === null, 'missing file should return null');
+
+        writeLiveReading({source: 'camera', lux: 12.5, timestamp: 1_700_000_000_000}, path);
+        const loaded = readLiveReading(path);
+        assert(loaded && loaded.source === 'camera' && loaded.lux === 12.5 &&
+            loaded.timestamp === 1_700_000_000_000, `unexpected loaded reading: ${JSON.stringify(loaded)}`);
+
+        writeFile(path, '{bad json');
+        assert(readLiveReading(path) === null, 'corrupt JSON should return null');
+
+        writeLiveReading({source: 'sun', lux: 0, timestamp: 1_700_000_000_001}, path);
+        assert(readLiveReading(path)?.source === 'sun', 'should overwrite corrupt file');
+        writeLiveReading(null, path);
+        assert(readLiveReading(path) === null, 'clearing with null should remove file');
+
+        // Graph resolution in camera mode uses actual webcam lux, not sun fallback.
+        const settings = createFakeSettings({
+            'light-source': 'camera',
+            'use-manual-location': true,
+            'manual-latitude': 40.71,
+            'manual-longitude': -74.01,
+        });
+        const midnight = new Date('2026-06-21T05:00:00Z');
+        const camGraph = resolveGraphReading({
+            configured: 'camera',
+            sensorLux: null,
+            liveReading: {source: 'camera', lux: 42, timestamp: midnight.getTime()},
+            now: midnight,
+            settings,
+        });
+        assert(camGraph.mode === 'camera' && camGraph.lux === 42 && camGraph.maxLux === 2000,
+            `expected live camera reading, got ${JSON.stringify(camGraph)}`);
+
+        // Camera mode falls back to sun only when no camera reading is available.
+        const camFallback = resolveGraphReading({
+            configured: 'camera',
+            sensorLux: null,
+            liveReading: {source: 'sun', lux: 0, timestamp: midnight.getTime()},
+            now: midnight,
+            settings,
+        });
+        assert(camFallback.mode === 'camera-fallback' && camFallback.lux === 0 && camFallback.maxLux === 1000,
+            `expected camera sun fallback, got ${JSON.stringify(camFallback)}`);
+
+        // Sun mode reports solar elevation and caps default scale at 1000 lux.
+        const noon = new Date('2026-06-21T17:00:00Z');
+        const sunGraph = resolveGraphReading({
+            configured: 'sun',
+            sensorLux: null,
+            liveReading: null,
+            now: noon,
+            settings,
+        });
+        assert(sunGraph.mode === 'sun' && sunGraph.lux === 1000 && sunGraph.maxLux === 1000 &&
+            sunGraph.elevation > 60, `unexpected sun graph: ${JSON.stringify(sunGraph)}`);
+
+        // Sensor mode prefers live sensor lux and reports null when absent.
+        const sensorGraph = resolveGraphReading({
+            configured: 'sensor',
+            sensorLux: 185,
+            liveReading: null,
+            now: noon,
+            settings,
+        });
+        assert(sensorGraph.mode === 'sensor' && sensorGraph.lux === 185 && sensorGraph.maxLux === 2000,
+            `unexpected sensor graph: ${JSON.stringify(sensorGraph)}`);
+        const missingSensor = resolveGraphReading({
+            configured: 'sensor',
+            sensorLux: null,
+            liveReading: null,
+            now: noon,
+            settings,
+        });
+        assert(missingSensor.mode === 'sensor' && missingSensor.lux === null,
+            `expected missing sensor null lux, got ${JSON.stringify(missingSensor)}`);
+    });
+});
+
+test('ScreenController publishes live camera and sun readings and clears on stop', () => {
+    const published = [];
+    const settings = createFakeSettings({enabled: true, 'light-source': 'camera'});
+    let resolveProbe = null;
+    const controller = new ScreenController({
+        settings,
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(false),
+        getLockState: () => false,
+        probeCamera: cb => {
+            resolveProbe = cb;
+            return {cancel() {}, whenStopped(fn) { fn(); }};
+        },
+        publishReading: reading => published.push(reading),
+    });
+    controller._connectSensor = () => {};
+    controller._connectUPower = () => {};
+    controller.start();
+    controller._lidState = 'lidless';
+    controller._onCameraEligibilityChanged();
+    assert(typeof resolveProbe === 'function', 'expected camera probe to start');
+    resolveProbe(14.5);
+    assert(published.length >= 1 && published.at(-1)?.source === 'camera' && published.at(-1)?.lux === 14.5,
+        `expected published camera reading 14.5, got ${JSON.stringify(published)}`);
+
+    controller.stop();
+    assert(published.at(-1) === null, `expected stop() to clear live reading, got ${JSON.stringify(published)}`);
+});
+
+test('Webcam smoothing uses wider deadband, gentler fade, and multi-frame averaging', () => {
+    // 1. Wider deadband ignores ~20% webcam auto-exposure jitter that a light sensor would react to.
+    const filter = new AmbientLightFilter();
+    filter.record(100, 0);
+    filter.record(122, 60_000_000);
+    const sensorEval = filter.evaluate(100, 'normal', 61_000_000, 1);
+    assert(sensorEval.retarget !== null || sensorEval.pending,
+        'sensor deadband should react to a 22% jump');
+    const camFilter = new AmbientLightFilter();
+    camFilter.record(100, 0);
+    camFilter.record(122, 60_000_000);
+    const camSmall = camFilter.evaluate(100, 'normal', 61_000_000, CAMERA_DEADBAND_SCALE);
+    assert(camSmall.retarget === null && !camSmall.pending,
+        `camera deadband should ignore 22% jitter, got ${JSON.stringify(camSmall)}`);
+
+    // A real room-light shift (e.g. 100 -> 20 lux) still triggers cleanly after slow window + dim delay.
+    camFilter.record(20, 120_000_000);
+    camFilter.evaluate(100, 'normal', 130_000_000, CAMERA_DEADBAND_SCALE);
+    const camBig = camFilter.evaluate(100, 'normal', 135_000_000, CAMERA_DEADBAND_SCALE);
+    assert(camBig.retarget !== null && camBig.retarget < 25,
+        `camera deadband should respond to real dark shift, got ${JSON.stringify(camBig)}`);
+
+    // 2. Camera fade rate is gentler (slower) than sensor fade rate.
+    const sensorRate = screenFadeRate(0.2, 0.8, 'normal');
+    const cameraRate = screenFadeRate(0.2, 0.8, 'normal', CAMERA_FADE_SCALE);
+    assert(cameraRate > 0 && Math.abs(cameraRate - sensorRate / CAMERA_FADE_SCALE) < 1e-6,
+        `expected camera fade rate ${sensorRate / CAMERA_FADE_SCALE}, got ${cameraRate}`);
+
+    // 3. probeCameraLux averages the last 3 frames when multiple frames are captured.
+    const loop = new GLib.MainLoop(null, false);
+    let measured = null;
+    const captureCmd = [
+        'python3', '-c',
+        // 5 frames of 64*48 bytes: first two dark (0), last three: 60, 90, 120 (avg 90).
+        'import sys; n = 64*48; sys.stdout.buffer.write(bytes([0]*n + [0]*n + [60]*n + [90]*n + [120]*n))',
+    ];
+    probeCameraLux(lux => {
+        measured = lux;
+        loop.quit();
+    }, {devicePath: null, captureCommand: captureCmd, v4l2Command: null});
+    loop.run();
+    const expected = estimateCameraLux({meanLuma: 90});
+    assert(measured === expected, `expected 3-frame average lux ${expected}, got ${measured}`);
+});
+
+test('Hybrid mode combines webcam anchor with smooth sunrise/sunset drift and respects lock safety', () => {
+    assert(resolveLightSource('hybrid', true) === 'hybrid', 'hybrid should override sensor');
+    assert(resolveLightSource('hybrid', false) === 'hybrid', 'hybrid should work without sensor');
+
+    // Night with indoor lights on: keeps webcam reading (no naive 50/50 dimming).
+    assert(combineHybridLux({cameraLux: 200, sunLuxAtSample: 0, currentSunLux: 0}) === 200,
+        'night with lights on should keep webcam lux');
+    // Noon with blackout curtains: keeps dim indoor reading.
+    assert(combineHybridLux({cameraLux: 15, sunLuxAtSample: 1000, currentSunLux: 1000}) === 15,
+        'noon with curtains closed should keep webcam lux');
+    // Sunrise drift between webcam samples glides upward smoothly.
+    const rising = combineHybridLux({cameraLux: 10, sunLuxAtSample: 5, currentSunLux: 50});
+    assert(rising > 25 && rising < 60, `expected smooth sunrise drift, got ${rising}`);
+    // Sunset drift between webcam samples glides downward smoothly.
+    const falling = combineHybridLux({cameraLux: 150, sunLuxAtSample: 300, currentSunLux: 30});
+    assert(falling > 15 && falling < 60, `expected smooth sunset drift, got ${falling}`);
+
+    // Graph resolution in hybrid mode uses live hybrid reading and falls back cleanly.
+    const settings = createFakeSettings({
+        'light-source': 'hybrid',
+        'use-manual-location': true,
+        'manual-latitude': 40.71,
+        'manual-longitude': -74.01,
+    });
+    const noon = new Date('2026-06-21T17:00:00Z');
+    const liveHybrid = resolveGraphReading({
+        configured: 'hybrid',
+        sensorLux: null,
+        liveReading: {source: 'hybrid', lux: 65, timestamp: noon.getTime()},
+        now: noon,
+        settings,
+    });
+    assert(liveHybrid.mode === 'hybrid' && liveHybrid.lux === 65 && liveHybrid.elevation > 60,
+        `expected live hybrid graph state, got ${JSON.stringify(liveHybrid)}`);
+    const fallbackHybrid = resolveGraphReading({
+        configured: 'hybrid',
+        sensorLux: null,
+        liveReading: null,
+        now: noon,
+        settings,
+    });
+    assert(fallbackHybrid.mode === 'hybrid-fallback' && fallbackHybrid.lux === 1000,
+        `expected hybrid sun fallback, got ${JSON.stringify(fallbackHybrid)}`);
+
+    // ScreenController in hybrid mode probes webcam when unlocked, publishes 'hybrid', and cancels on lock.
+    let locked = false;
+    let cancelled = false;
+    let resolveProbe = null;
+    const published = [];
+    const controller = new ScreenController({
+        settings: createFakeSettings({enabled: true, 'light-source': 'hybrid'}),
+        backend: createFakeKdeBackend(),
+        keyboard: createFakeKeyboard(false),
+        getLockState: () => locked,
+        probeCamera: cb => {
+            resolveProbe = cb;
+            return {cancel() { cancelled = true; }, whenStopped(fn) { fn(); }};
+        },
+        publishReading: reading => published.push(reading),
+    });
+    controller._connectSensor = () => {};
+    controller._connectUPower = () => {};
+    controller.start();
+    controller._lidState = 'lidless';
+    controller._onCameraEligibilityChanged();
+    assert(typeof resolveProbe === 'function', 'hybrid mode should start camera probe when unlocked');
+    resolveProbe(35);
+    assert(published.at(-1)?.source === 'hybrid' && published.at(-1)?.lux === 35,
+        `expected published hybrid reading 35, got ${JSON.stringify(published)}`);
+
+    // Locking switches hybrid mode to sun fallback and cancels any new probe.
+    locked = true;
+    controller.onLockStateChanged();
+    assert(published.at(-1)?.source === 'sun',
+        `expected lock in hybrid mode to fall back to sun, got ${JSON.stringify(published.at(-1))}`);
+    controller.stop();
 });
