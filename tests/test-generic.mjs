@@ -28,6 +28,7 @@ import {
 } from '../lux-capacitor@extensions/brightnessModel.js';
 import {
     combineHybridLux,
+    detectLocation,
     estimateCameraLux,
     parseZone1970Coordinates,
     probeCameraLux,
@@ -255,6 +256,18 @@ test('lightSource sun elevation, timezone lookup, source resolution, and camera 
     const brightCam = estimateCameraLux({meanLuma: 150, exposureUs: 2000, gain: 1});
     const darkCam = estimateCameraLux({meanLuma: 80, exposureUs: 50_000, gain: 4});
     assert(brightCam > darkCam && darkCam > 0, `camera exposure estimate inverted: ${brightCam} vs ${darkCam}`);
+});
+
+test('detectLocation finds Europe/Amsterdam in zone.tab when zone1970.tab omits it', () => {
+    withTempDir(dir => {
+        const zoneTabPath = `${dir}/zone1970.tab`;
+        const fallbackZoneTabPath = `${dir}/zone.tab`;
+        writeFile(zoneTabPath, 'BE,NL\t+5050+00420\tEurope/Brussels\n');
+        writeFile(fallbackZoneTabPath, 'NL\t+5222+00454\tEurope/Amsterdam\n');
+        const loc = detectLocation({zoneTabPath, fallbackZoneTabPath, timezone: 'Europe/Amsterdam'});
+        assert(loc.source === 'timezone' && Math.abs(loc.latitude - 52.37) < 0.01 &&
+            Math.abs(loc.longitude - 4.9) < 0.01, `unexpected Amsterdam location: ${JSON.stringify(loc)}`);
+    });
 });
 
 function createFakeSettings(initial = {}) {

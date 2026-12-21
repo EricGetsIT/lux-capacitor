@@ -4,6 +4,7 @@ import GLib from 'gi://GLib';
 
 const DEG = Math.PI / 180;
 const ZONE1970_PATH = '/usr/share/zoneinfo/zone1970.tab';
+const ZONE_TAB_PATH = '/usr/share/zoneinfo/zone.tab';
 const COLOR_SCHEMA = 'org.gnome.settings-daemon.plugins.color';
 
 /** Resolve the effective light source given the user setting and hardware presence. */
@@ -72,7 +73,7 @@ function parseIso6709Part(part) {
     return sign * (deg + min / 60 + sec / 3600);
 }
 
-/** Parse coordinates for an IANA timezone name from zone1970.tab contents. */
+/** Parse coordinates for an IANA timezone name from zone1970.tab or zone.tab. */
 export function parseZone1970Coordinates(tabText, timezone) {
     if (!tabText || !timezone)
         return null;
@@ -133,7 +134,9 @@ function readGnomeCoordinates() {
 }
 
 /** Resolve user coordinates: manual setting -> GNOME Night Light -> system timezone -> (0, 0). */
-export function detectLocation({settings = null, zoneTabPath = ZONE1970_PATH, timezone = null} = {}) {
+export function detectLocation({
+    settings = null, zoneTabPath = ZONE1970_PATH, fallbackZoneTabPath = ZONE_TAB_PATH, timezone = null,
+} = {}) {
     if (settings?.get_boolean?.('use-manual-location')) {
         const latitude = settings.get_double('manual-latitude');
         const longitude = settings.get_double('manual-longitude');
@@ -146,15 +149,17 @@ export function detectLocation({settings = null, zoneTabPath = ZONE1970_PATH, ti
         return gnome;
     const tz = timezone ?? readSystemTimezone();
     if (tz) {
-        try {
-            const [ok, bytes] = GLib.file_get_contents(zoneTabPath);
-            if (ok) {
-                const coords = parseZone1970Coordinates(new TextDecoder().decode(bytes), tz);
-                if (coords)
-                    return {...coords, source: 'timezone', timezone: tz};
+        for (const path of [zoneTabPath, fallbackZoneTabPath]) {
+            try {
+                const [ok, bytes] = GLib.file_get_contents(path);
+                if (ok) {
+                    const coords = parseZone1970Coordinates(new TextDecoder().decode(bytes), tz);
+                    if (coords)
+                        return {...coords, source: 'timezone', timezone: tz};
+                }
+            } catch {
+                // The zone table may be missing.
             }
-        } catch {
-            // zone1970.tab missing.
         }
     }
     return {latitude: 0, longitude: 0, source: 'fallback'};
