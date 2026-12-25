@@ -50,7 +50,7 @@ const UPOWER_XML = `
 const UPowerProxy = Gio.DBusProxy.makeProxyWrapper(UPOWER_XML);
 const SCREEN_OPTION_KEYS = ['transition-speed', 'light-sensitivity',
     'screen-min-brightness', 'screen-max-brightness', 'dim-on-battery'];
-const LIGHT_SOURCE_KEYS = ['light-source', 'camera-interval-minutes',
+const LIGHT_SOURCE_KEYS = ['light-source', 'camera-interval-minutes', 'camera-device',
     'use-manual-location', 'manual-latitude', 'manual-longitude'];
 
 const TICK_MS = 33;
@@ -58,6 +58,7 @@ const LUX_CHECK_MS = 250;
 const MANUAL_HOLD_US = 1_500_000;
 const SENSOR_SETTLE_US = 5_000_000;
 const SAVE_DELAY_MS = 500;
+const SETTLE_MS = 200;
 
 // Track stopping camera probes across stop/start and GNOME disable/enable lifecycles
 // so a new controller never launches a second capture before the previous process exits.
@@ -71,6 +72,35 @@ function notifyTeardownWaiters() {
         waiter();
 }
 
+/**
+ * Wrap a costly brightness write so that a burst of calls becomes one write of the
+ * latest value, after no new value has arrived for settleMs.
+ */
+export function settledWrite(write, settleMs = SETTLE_MS) {
+    let timerId = 0;
+    let latest = [];
+    const settled = (...args) => {
+        latest = args;
+        removeSource(timerId);
+        timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
+            timerId = 0;
+            write(...latest);
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+    settled.cancel = () => {
+        timerId = removeSource(timerId);
+    };
+    settled.flush = () => {
+        if (!timerId)
+            return;
+        settled.cancel();
+        write(...latest);
+    };
+    Object.defineProperty(settled, 'pending', {get: () => timerId !== 0});
+    return settled;
+}
+
 function needsWrite(shown, level, step) {
     if (step) {
         const maxLevel = Math.round(1 / step);
@@ -79,8 +109,8 @@ function needsWrite(shown, level, step) {
     return Math.abs(level - shown) >= BRIGHTNESS_EPSILON;
 }
 
-// backend.value is 0..1, or null while unavailable. The desktop calls
-// onUserChange() for manual changes only.
+// backend.value is 0..1, or null while unavailable. backend.instant skips the fade
+// where every write is costly. The desktop calls onUserChange() for manual changes only.
 export class ScreenController {
     constructor({
         settings,
@@ -323,6 +353,14 @@ export class ScreenController {
         return resolveLightSource(this._configuredLightSource(), hasSensor);
     }
 
+    _cameraDevice() {
+        try {
+            return this._settings.get_string('camera-device') || undefined;
+        } catch {
+            return undefined;
+        }
+    }
+
     _usesCamera() {
         const configured = this._configuredLightSource();
         return configured === 'camera' || configured === 'hybrid';
@@ -416,7 +454,7 @@ export class ScreenController {
             } catch {
                 // Default 5 minutes in minimal test settings mocks.
             }
-            const modeKey = `${active}:${minutes}`;
+            const modeKey = `${active}:${minutes}:${this._cameraDevice() ?? ''}`;
             if (this._fallbackMode === modeKey && this._fallbackTimerId &&
                 !(active === 'hybrid' && configChanged))
                 return;
@@ -545,7 +583,7 @@ export class ScreenController {
                 this._hybridAnchor = null;
                 this._sampleSun();
             }
-        });
+        }, {devicePath: this._cameraDevice()});
     }
 
     _updateSensorClaim() {
@@ -977,7 +1015,7 @@ export class ScreenController {
         const fadeScale = isCameraDriven ? CAMERA_FADE_SCALE : 1;
         this._fadeRate ??= screenFadeRate(this._level, this._target, this._speed, fadeScale);
         const next = advanceScreenBrightness(this._level, this._target, this._velocity, this._fadeRate, dt);
-        const done = Math.abs(next.level - this._target) <= BRIGHTNESS_EPSILON;
+        const done = this._backend.instant || Math.abs(next.level - this._target) <= BRIGHTNESS_EPSILON;
         this._level = done ? this._target : next.level;
         this._velocity = done ? 0 : next.velocity;
         if (needsWrite(shown, this._level, step))

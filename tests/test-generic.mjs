@@ -27,9 +27,13 @@ import {
     screenFadeRate,
 } from '../lux-capacitor@extensions/brightnessModel.js';
 import {
+    DdcScreenBackend, parseBrightness, parseDetectedBuses,
+} from '../lux-capacitor@extensions/ddcScreenBackend.js';
+import {
     combineHybridLux,
     detectLocation,
     estimateCameraLux,
+    listCameras,
     parseZone1970Coordinates,
     probeCameraLux,
     readLiveReading,
@@ -181,7 +185,201 @@ test('GenericScreenBackend writes via logind, skips unchanged writes, and respec
 test('selectScreenBackend picks KdeScreenBackend on Plasma and GenericScreenBackend otherwise', () => {
     const fakeKde = new KdeScreenBackend({}, () => ({}));
     assert(selectScreenBackend({hasKde: true, makeKde: () => fakeKde}) === fakeKde, 'expected KDE backend');
-    assert(selectScreenBackend({hasKde: false}) instanceof GenericScreenBackend, 'expected generic backend');
+    assert(selectScreenBackend({hasKde: false, hasBacklight: true, hasDdcutil: true}) instanceof GenericScreenBackend,
+        'a laptop panel must win over DDC/CI');
+    assert(selectScreenBackend({hasKde: false, hasBacklight: false, hasDdcutil: true}) instanceof DdcScreenBackend,
+        'expected the external monitor backend');
+    assert(selectScreenBackend({hasKde: false, hasBacklight: false, hasDdcutil: false}) instanceof GenericScreenBackend,
+        'expected generic backend without ddcutil');
+    assert(selectScreenBackend({hasKde: false, hasBacklight: false, hasDdcutil: true, desktop: 'KDE',
+        makeKde: () => fakeKde}) === fakeKde, 'DDC/CI competes with a late PowerDevil');
+});
+
+const DETECTED = `Display 1
+   I2C bus:          /dev/i2c-4
+   DRM connector:    card1-DP-1
+   Monitor:          GBT:G34WQC A:
+
+Invalid display
+   I2C bus:          /dev/i2c-5
+   DRM connector:    card1-eDP-1
+
+Display 2
+   I2C bus:          /dev/i2c-7
+   Monitor:          DEL:U2720Q:
+`;
+
+function ddcFixture() {
+    const levels = {4: [50, 100], 7: [40, 80]};
+    const pending = [];
+    const writes = [];
+    const events = [];
+    const f = {levels, pending, writes, events, broken: [], screen: {
+        autoEnabled: true, retarget: () => events.push('retarget'), onUserChange: () => events.push('user')}};
+    f.backend = new DdcScreenBackend({settleMs: 5, run(args, _cancellable, done) {
+        assert(!pending.length, 'two ddcutil commands ran at once');
+        pending.push(() => {
+            const bus = args.at(-1);
+            if (f.broken.includes(bus) || f.broken.includes(args[0])) {
+                done(null);
+            } else if (args[0] === 'detect') {
+                done(DETECTED);
+            } else if (args[0] === 'getvcp') {
+                done(`VCP 10 C ${levels[bus].join(' ')}\n`);
+            } else {
+                writes.push(`${bus}:${args[2]}`);
+                levels[bus][0] = Number(args[2]);
+                done('');
+            }
+        });
+    }});
+    f.step = () => pending.shift()();
+    f.drain = () => {
+        while (pending.length)
+            f.step();
+    };
+    f.settle = () => {
+        while (f.backend._write.pending)
+            GLib.MainContext.default().iteration(true);
+    };
+    f.backend.start(f.screen);
+    return f;
+}
+
+test('DDC/CI output parsing skips unusable monitors and unreadable levels', () => {
+    assert(parseDetectedBuses(DETECTED).join() === '4,7', 'wrong monitor list');
+    assert(parseDetectedBuses('No displays found.\n').length === 0, 'monitor invented');
+    const {raw, max} = parseBrightness('VCP 10 C 50 100\n');
+    assert(raw === 50 && max === 100, 'wrong level');
+    for (const text of ['VCP 10 ERR\n', 'VCP 10 C 0 0\n', ''])
+        assert(parseBrightness(text) === null, `accepted ${JSON.stringify(text)}`);
+});
+
+test('DDC/CI writes once per monitor, one command at a time, and ends at the newest level', () => {
+    const f = ddcFixture();
+    assert(f.backend.value === null, 'level reported before detection');
+    f.drain();
+    assert(f.backend.value === 0.5 && f.events.join() === 'retarget', 'detection did not retarget Auto');
+    for (let level = 50; level <= 75; level++)
+        f.backend.setSilently(level / 100);
+    f.settle();
+    // A newer level arrives while the first monitor is still being written.
+    f.backend.setSilently(0.25);
+    f.settle();
+    f.drain();
+    assert(f.writes.join() === '4:75,7:60,4:25,7:20', `unexpected writes: ${f.writes}`);
+    f.backend.stop();
+});
+
+test('DDC/CI learns monitor button changes, ignores rounding, and recovers from a sleeping monitor', () => {
+    const f = ddcFixture();
+    f.drain();
+    f.levels[4][0] = 51;
+    f.backend._poll();
+    f.drain();
+    assert(f.events.join() === 'retarget', 'rounding was learned');
+    f.levels[4][0] = 80;
+    f.backend._poll();
+    f.drain();
+    assert(f.events.join() === 'retarget,user' && f.backend.value === 0.8, 'button change was missed');
+    f.settle();
+    f.drain();
+    assert(f.writes.join() === '4:80,7:64', 'the second monitor did not follow the first');
+    f.broken = ['getvcp'];
+    f.backend._poll();
+    f.drain();
+    assert(f.backend.value === null, 'sleeping monitor still has a level');
+    f.backend.setSilently(0.3);
+    assert(!f.backend._write.pending, 'wrote to a sleeping monitor');
+    f.broken = [];
+    f.backend._detect();
+    f.drain();
+    assert(f.backend.value === 0.8 && f.events.at(-1) === 'retarget', 'monitor did not recover');
+    f.backend._poll();
+    f.backend.stop();
+    assert(!f.backend._timerId && f.backend.value === null, 'stop left a timer behind');
+});
+
+test('DDC/CI aligns monitors, survives one bad monitor, and drops a write after Auto is switched off', () => {
+    const f = ddcFixture();
+    f.levels[7][0] = 10;
+    f.drain();
+    f.settle();
+    f.drain();
+    assert(f.writes.join() === '4:50,7:40', `monitors were not aligned: ${f.writes}`);
+    f.broken = ['4'];
+    f.backend.setSilently(0.75);
+    f.settle();
+    f.drain();
+    assert(f.levels[7][0] === 60 && f.backend.value === 0.75, 'one bad monitor stopped the other');
+    f.backend.setSilently(0.25);
+    f.screen.autoEnabled = false;
+    f.settle();
+    f.drain();
+    assert(f.levels[7][0] === 60 && f.backend.value === 0.75, 'wrote after Auto was switched off');
+    assert(!f.events.includes('user'), 'an Auto level was learned');
+    f.backend.stop();
+});
+
+test('DDC/CI does not learn its own write on a monitor with coarse steps', () => {
+    const f = ddcFixture();
+    f.levels[4] = [5, 10];
+    f.drain();
+    f.backend.setSilently(0.23);
+    f.settle();
+    f.drain();
+    f.backend._poll();
+    f.drain();
+    assert(f.levels[4][0] === 2 && !f.events.includes('user'), 'rounded write was learned');
+    f.backend.stop();
+});
+
+test('Auto reaches its target in one write where every write is costly', () => {
+    const levels = [];
+    const backend = {value: 0.5, instant: true, setSilently(level) { levels.push(this.value = level); }};
+    const screen = new ScreenController({settings: {}, backend});
+    Object.assign(screen, {_autoEnabled: true, _speed: 'normal', _target: 0.08, _level: null, _holdUntil: 0});
+    screen._lastTick = GLib.get_monotonic_time() - 33_000;
+    assert(screen._tick() === GLib.SOURCE_REMOVE && levels.join() === '0.08', `faded: ${levels}`);
+});
+
+test('Webcams are listed once with a stable path and a name', () => {
+    withTempDir(dir => {
+        for (const [node, index, name] of [['video0', 0, 'Logitech BRIO'], ['video1', 1, 'Logitech BRIO'],
+            ['video4', 0, 'ShadowCast 3']]) {
+            writeFile(`${dir}/sys/${node}/index`, `${index}\n`);
+            writeFile(`${dir}/sys/${node}/name`, `${name}\n`);
+        }
+        writeFile(`${dir}/sys/video6/index`, '0\n');
+        for (const [link, node] of [['by-id/brio', 'video0'], ['by-path/usb-1', 'video0'], ['by-path/usb-2', 'video4']]) {
+            GLib.mkdir_with_parents(GLib.path_get_dirname(`${dir}/${link}`), 0o700);
+            Gio.File.new_for_path(`${dir}/${link}`).make_symbolic_link(`../../${node}`, null);
+        }
+        const cameras = listCameras({sysfsDir: `${dir}/sys`, linkDir: dir});
+        assert(JSON.stringify(cameras) === JSON.stringify([[`${dir}/by-id/brio`, 'Logitech BRIO'],
+            [`${dir}/by-path/usb-2`, 'ShadowCast 3'], ['/dev/video6', 'video6']]),
+        `unexpected list: ${JSON.stringify(cameras)}`);
+        assert(listCameras({sysfsDir: `${dir}/none`, linkDir: `${dir}/none`}).length === 0, 'camera invented');
+    });
+});
+
+test('Choosing another webcam samples it at once', () => {
+    const settings = createFakeSettings({'light-source': 'camera', 'camera-device': ''});
+    const used = [];
+    const screen = new ScreenController({settings, backend: {value: 0.5, setSilently() {}},
+        getLockState: () => false, publishReading() {},
+        probeCamera: (_callback, {devicePath}) => {
+            used.push(devicePath);
+            return {cancel() {}, whenStopped: fn => fn()};
+        }});
+    screen._connectSensor = () => {};
+    screen._connectUPower = () => {};
+    screen.start();
+    screen._lidState = 'lidless';
+    screen._onCameraEligibilityChanged();
+    settings.set_string('camera-device', '/dev/video4');
+    assert(used.join() === ',/dev/video4', `sampled ${JSON.stringify(used)}`);
+    screen.stop();
 });
 
 test('KDE isUserChange ignores PowerDevil DimDisplay and BrightnessControl', () => {
@@ -516,6 +714,11 @@ function waitUntil(predicate, timeoutMs = 2000) {
     return predicate();
 }
 
+// A child creates its PID file a moment before it writes the number.
+function hasText(path) {
+    return GLib.file_test(path, GLib.FileTest.EXISTS) && GLib.file_get_contents(path)[1].length > 0;
+}
+
 function isPidAlive(pid) {
     if (!GLib.file_test(`/proc/${pid}/stat`, GLib.FileTest.EXISTS))
         return false;
@@ -732,7 +935,7 @@ test('Active camera capture child exits promptly on lock, lid close, provider lo
             ss.replyActive(false);
             upower.attach(session.screen);
 
-            assert(waitUntil(() => GLib.file_test(pidFile, GLib.FileTest.EXISTS), 2000),
+            assert(waitUntil(() => hasText(pidFile), 2000),
                 `${kind}: capture child never started`);
             const [, bytes] = GLib.file_get_contents(pidFile);
             const childPid = Number(new TextDecoder().decode(bytes).trim());
@@ -993,7 +1196,7 @@ test('probeCameraLux cancels cleanly during startup and force-exits delayed SIGT
         h1.cancel();
         assert(waitUntil(() => startupStopped, 2000), 'startup cancel did not finish teardown');
         assert(startupCb === 0, 'cancelled startup probe invoked callback');
-        if (GLib.file_test(startupPidFile, GLib.FileTest.EXISTS)) {
+        if (hasText(startupPidFile)) {
             const [, bytes] = GLib.file_get_contents(startupPidFile);
             const pid = Number(new TextDecoder().decode(bytes).trim());
             assert(!isPidAlive(pid), `startup-cancelled child ${pid} still alive`);
@@ -1014,7 +1217,7 @@ test('probeCameraLux cancels cleanly during startup and force-exits delayed SIGT
             ],
         });
         h2.whenStopped(() => { ignoreStopped = true; });
-        assert(waitUntil(() => GLib.file_test(ignorePidFile, GLib.FileTest.EXISTS), 2000),
+        assert(waitUntil(() => hasText(ignorePidFile), 2000),
             'delayed-termination stand-in never started');
         const [, bytes2] = GLib.file_get_contents(ignorePidFile);
         const childPid = Number(new TextDecoder().decode(bytes2).trim());
@@ -1443,7 +1646,7 @@ test('Daemon shutdown handler keeps main loop dispatching until delayed capture 
         ss.replyActive(false);
         upower.attach(session.screen);
 
-        assert(waitUntil(() => GLib.file_test(pidFile, GLib.FileTest.EXISTS), 2000),
+        assert(waitUntil(() => hasText(pidFile), 2000),
             'shutdown stand-in capture process never started');
         const [, bytes] = GLib.file_get_contents(pidFile);
         const childPid = Number(new TextDecoder().decode(bytes).trim());

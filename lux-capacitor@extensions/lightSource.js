@@ -183,8 +183,51 @@ export function estimateCameraLux({meanLuma, exposureUs = null, gain = 1}) {
     return Math.round(Math.pow(norm, 2.2) * 800 * 10) / 10;
 }
 
-const DEFAULT_CAPTURE_COMMAND = [
-    'gst-launch-1.0', '-q', 'v4l2src', 'num-buffers=10', '!',
+const DEFAULT_CAMERA = '/dev/video0';
+
+/**
+ * List webcams as [device path, name]. Prefers the /dev/v4l links, because
+ * /dev/videoN can belong to another camera after a restart.
+ */
+export function listCameras({sysfsDir = '/sys/class/video4linux', linkDir = '/dev/v4l'} = {}) {
+    const names = path => {
+        try {
+            const dir = GLib.Dir.open(path, 0);
+            const found = [];
+            for (let name = dir.read_name(); name !== null; name = dir.read_name())
+                found.push(name);
+            dir.close();
+            return found.sort();
+        } catch {
+            return [];
+        }
+    };
+    const read = path => {
+        try {
+            return new TextDecoder().decode(GLib.file_get_contents(path)[1]).trim();
+        } catch {
+            return null;
+        }
+    };
+    const links = new Map();
+    // Later links win: by-id names the camera itself, by-path only its port.
+    for (const dir of [`${linkDir}/by-path`, `${linkDir}/by-id`]) {
+        for (const name of names(dir)) {
+            try {
+                links.set(GLib.path_get_basename(GLib.file_read_link(`${dir}/${name}`)), `${dir}/${name}`);
+            } catch {
+                // Unplugged while listing.
+            }
+        }
+    }
+    // Index 0 is the picture; higher indexes carry metadata or extra formats.
+    return names(sysfsDir)
+        .filter(node => read(`${sysfsDir}/${node}/index`) === '0')
+        .map(node => [links.get(node) ?? `/dev/${node}`, read(`${sysfsDir}/${node}/name`) || node]);
+}
+
+const captureCommandFor = device => [
+    'gst-launch-1.0', '-q', 'v4l2src', ...device ? [`device=${device}`] : [], 'num-buffers=10', '!',
     'videoconvert', '!', 'videoscale', '!',
     'video/x-raw,format=GRAY8,width=64,height=48', '!', 'fdsink',
 ];
@@ -212,8 +255,8 @@ function parseV4l2Output(text) {
  * asynchronously only after the spawned process has exited and been reaped.
  */
 export function probeCameraLux(callback, {
-    devicePath = '/dev/video0',
-    captureCommand = DEFAULT_CAPTURE_COMMAND,
+    devicePath = DEFAULT_CAMERA,
+    captureCommand = captureCommandFor(devicePath),
     v4l2Command = undefined,
     captureTimeoutMs = CAPTURE_TIMEOUT_MS,
     v4l2TimeoutMs = V4L2_TIMEOUT_MS,
@@ -526,32 +569,7 @@ export function resolveGraphReading({
                 timestamp: liveReading.timestamp,
             };
         }
-        if (active === 'hybrid') {
         const loc = detectLocation({settings});
-        const elevation = sunElevation(now, loc.latitude, loc.longitude);
-        if (liveReading?.source === 'hybrid') {
-            return {
-                active,
-                mode: 'hybrid',
-                lux: liveReading.lux,
-                maxLux: 2000,
-                elevation,
-                timestamp: liveReading.timestamp,
-            };
-        }
-        const lux = liveReading?.source === 'sun'
-            ? liveReading.lux
-            : sunElevationToLux(elevation);
-        return {
-            active,
-            mode: 'hybrid-fallback',
-            lux,
-            maxLux: 1000,
-            elevation,
-            timestamp: liveReading?.timestamp ?? null,
-        };
-    }
-    const loc = detectLocation({settings});
         const elevation = sunElevation(now, loc.latitude, loc.longitude);
         const lux = liveReading?.source === 'sun'
             ? liveReading.lux

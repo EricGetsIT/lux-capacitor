@@ -4,7 +4,8 @@ import GLib from 'gi://GLib';
 import GLibUnix from 'gi://GLibUnix';
 import System from 'system';
 
-import {GenericScreenBackend} from './genericScreenBackend.js';
+import {DdcScreenBackend} from './ddcScreenBackend.js';
+import {GenericScreenBackend, pickBacklight} from './genericScreenBackend.js';
 import {KdeScreenBackend} from './kdeScreenBackend.js';
 import {KeyboardController} from './keyboardController.js';
 import {probeCameraLux} from './lightSource.js';
@@ -359,7 +360,10 @@ export class ServiceLockMonitor {
 }
 
 export function selectScreenBackend({hasKde = null, makeKde = () => new KdeScreenBackend(),
-    makeGeneric = () => new GenericScreenBackend()} = {}) {
+    makeGeneric = () => new GenericScreenBackend(), makeDdc = () => new DdcScreenBackend(),
+    hasBacklight = pickBacklight() !== null,
+    hasDdcutil = GLib.find_program_in_path('ddcutil') !== null,
+    desktop = GLib.getenv('XDG_CURRENT_DESKTOP') ?? ''} = {}) {
     let useKde = hasKde;
     if (useKde === null) {
         try {
@@ -372,7 +376,14 @@ export function selectScreenBackend({hasKde = null, makeKde = () => new KdeScree
             useKde = false;
         }
     }
-    return useKde ? makeKde() : makeGeneric();
+    // PowerDevil controls external monitors itself, but may start after this service.
+    if (useKde || (!hasBacklight && desktop.split(':').includes('KDE')))
+        return makeKde();
+    if (!hasBacklight && hasDdcutil)
+        return makeDdc();
+    if (!hasBacklight)
+        console.warn('Lux Capacitor: install ddcutil to control external monitors');
+    return makeGeneric();
 }
 
 export function createServiceSession({

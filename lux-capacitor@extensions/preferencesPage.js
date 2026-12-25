@@ -8,7 +8,7 @@ import {
     limitedCurve, normalizeLightReading, parseAnchors, preferredBrightness, removePreference,
 } from './brightnessModel.js';
 import {
-    detectLocation, liveReadingPath, readLiveReading, resolveGraphReading,
+    detectLocation, listCameras, liveReadingPath, readLiveReading, resolveGraphReading,
 } from './lightSource.js';
 
 const SPEEDS = [['subtle', 'Subtle'], ['normal', 'Normal'], ['fast', 'Fast']];
@@ -435,6 +435,13 @@ export function buildPreferences(window, settings, {service = false, kde = false
     const camInterval = spinRow(settings, track, 'camera-interval-minutes', 'Webcam interval (minutes)',
         'Briefly activates the webcam (indicator light blinks) and uses a little battery', 1, 30);
     lightSourceGroup.add(camInterval);
+    const cameras = [['', 'Default'], ...listCameras()];
+    const savedCamera = settings.get_string('camera-device');
+    if (!cameras.some(([device]) => device === savedCamera))
+        cameras.push([savedCamera, 'Saved webcam (not connected)']);
+    const camDevice = comboRow(settings, track, 'camera-device', 'Webcam',
+        'Without this webcam, brightness follows the sun position', cameras);
+    lightSourceGroup.add(camDevice);
     const manualLoc = new Adw.SwitchRow({title: 'Manual location'});
     settings.bind('use-manual-location', manualLoc, 'active', Gio.SettingsBindFlags.DEFAULT);
     lightSourceGroup.add(manualLoc);
@@ -465,6 +472,7 @@ export function buildPreferences(window, settings, {service = false, kde = false
         lonRow.visible = isManual;
         const source = settings.get_string('light-source');
         camInterval.visible = source === 'camera' || source === 'hybrid';
+        camDevice.visible = camInterval.visible;
     };
     syncLocationUI();
     for (const key of ['light-source', 'use-manual-location', 'manual-latitude', 'manual-longitude'])
