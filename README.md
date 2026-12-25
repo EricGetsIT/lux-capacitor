@@ -19,6 +19,7 @@ Lux Capacitor smoothly adjusts your laptop's screen and keyboard backlight to ma
 
 - **Works across Linux desktops:** GNOME Shell 50/51 (extension), KDE Plasma 6.2+, older GNOME 46–49, Cinnamon, Xfce, MATE, Budgie, and more (background service).
 - **Works across Linux laptops:** Built and hardware-tested on a **Framework Laptop 13 (AMD Ryzen AI 300 Series)**, with dynamic keyboard-backlight discovery and UPower scaling for ThinkPad, Dell, ASUS, HP, and other laptops.
+- **Works with external monitors:** GNOME (HDR mode) and KDE Plasma control them directly; other desktops use DDC/CI through `ddcutil` (beta).
 - **Works even without a light sensor:** Automatically falls back to **sun position** (or optional **webcam** light sampling) on laptops and PCs with no ambient-light sensor.
 
 > [!NOTE]
@@ -113,6 +114,8 @@ Configure transitions, sensitivity, battery dimming, light source, keyboard beha
 | **Atomic Fedora** (Bazzite, Silverblue, Kinoite) | `rpm-ostree` + `/etc` resume unit | **Beta** (installer-tested) |
 | **Non-Framework laptops** (ThinkPad, Dell, ASUS, HP, etc.) | Extension or Service | **Not hardware-tested** (unit-tested) |
 
+- **External monitors (beta, not hardware-tested):** on a PC without a laptop panel, the background service controls monitors through DDC/CI on desktops other than KDE Plasma. Install `ddcutil` from your distribution, turn on **DDC/CI** in the monitor's own menu, and restart. `ddcutil getvcp 10` must work without `sudo`. All monitors follow the same level, and changes made with the first monitor's buttons are learned within about 10 seconds. This doesn't apply to the GNOME 50/51 extension.
+- **HDR on GNOME 50/51:** the slider moves the screen in one step shortly after you stop, instead of continuously, because dragging it can [freeze the display](https://gitlab.gnome.org/GNOME/mutter/-/work_items/4107).
 - On **GNOME 50/51**, Lux Capacitor runs as a Shell extension.
 - On **KDE Plasma** and **all other desktops**, it runs as `lux-capacitor.service` (with an XDG autostart fallback) and adds a **Lux Capacitor** settings app to your application menu. It automatically stays off in GNOME 50/51 sessions so a multi-desktop laptop never runs two controllers.
 
@@ -147,6 +150,7 @@ Open **Extensions → Lux Capacitor → Settings** on GNOME 50/51 (or `gnome-ext
 | Setting | Description | Default |
 | --- | --- | --- |
 | **Source** | **Auto** (light sensor if present, else sun position), **Light sensor**, **Sun position**, or **Webcam (beta)**. | Auto |
+| **Webcam** | Which webcam to sample when more than one is connected. | Default (`/dev/video0`) |
 | **Webcam interval** | Minutes between brief webcam light samples in Webcam mode (1–30). | 5 minutes |
 | **Manual location** | Override automatic coordinates (GNOME Night Light or time zone) with manual latitude/longitude. | Off |
 

@@ -23,7 +23,7 @@ mkdir -p "$share"
 stage=$(mktemp -d "$share/.lux-capacitor-XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage/app/schemas"
-cp "$source_dir"/{brightnessModel,lightSource,keyboardController,screenController,genericScreenBackend,kdeScreenBackend,preferencesPage,schema,daemon,settingsApp}.js "$stage/app/"
+cp "$source_dir"/{brightnessModel,lightSource,keyboardController,screenController,genericScreenBackend,kdeScreenBackend,ddcScreenBackend,preferencesPage,schema,daemon,settingsApp}.js "$stage/app/"
 cp "$source_dir"/schemas/*.xml "$stage/app/schemas/"
 glib-compile-schemas --strict "$stage/app/schemas"
 

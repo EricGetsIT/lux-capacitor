@@ -8,7 +8,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import {KeyboardController, isLevel, removeSource} from './keyboardController.js';
-import {BRIGHTNESS_EPSILON, ScreenController} from './screenController.js';
+import {BRIGHTNESS_EPSILON, ScreenController, settledWrite} from './screenController.js';
 
 const POWER_SCHEMA = 'org.gnome.settings-daemon.plugins.power';
 // Releases up to 0.2.5 stored their settings here.
@@ -30,6 +30,16 @@ function patchMethod(object, name, wrap) {
         else
             delete object[name];
     };
+}
+
+// In HDR mode mutter has no hardware backlight to set. It rebuilds the monitor's
+// colour state for every level instead, and dragging the slider can freeze the
+// display (https://gitlab.gnome.org/GNOME/mutter/-/work_items/4107).
+function hasSoftwareBacklight(scale) {
+    return scale.monitor.get_monitors().some(monitor => {
+        const backlight = monitor.is_active() && monitor.get_backlight();
+        return backlight && GObject.type_name_from_instance(backlight) === 'MetaBacklightRefWhite';
+    });
 }
 
 export default class LuxCapacitorExtension extends Extension {
@@ -218,6 +228,9 @@ export default class LuxCapacitorExtension extends Extension {
             get value() {
                 return manager.globalScale?.value ?? null;
             },
+            get instant() {
+                return manager.scales.some(hasSoftwareBacklight);
+            },
             setSilently: value => this._setBrightnessSilently(value),
         };
     }
@@ -353,13 +366,41 @@ export default class LuxCapacitorExtension extends Extension {
                 patchMethod(scale, 'stepDown', () => () => {
                     scale.value = Math.max(0, scale.value - this._keyStepFor(scale));
                 }),
+                ...scale.setBacklight ? this._patchSetBacklight(scale) : [],
             ]);
         }
     }
 
+    // The slider, the brightness keys and Auto all end in setBacklight().
+    _patchSetBacklight(scale) {
+        const original = scale.setBacklight;
+        const write = settledWrite(brightness => {
+            // The backlight reports this write before the scale has recorded it.
+            // Without the guard the manager would treat it as an outside change.
+            const manager = this._manager;
+            const previousInhibit = manager._inhibitUpdates;
+            manager._inhibitUpdates = true;
+            try {
+                original.call(scale, brightness);
+            } finally {
+                manager._inhibitUpdates = previousInhibit;
+            }
+        });
+        return [
+            patchMethod(scale, 'setBacklight', () => brightness => {
+                if (hasSoftwareBacklight(scale))
+                    write(brightness);
+                else
+                    original.call(scale, brightness);
+            }),
+            // A replaced scale's monitor may be gone, so only disable() writes the last level.
+            (flush = false) => flush ? write.flush() : write.cancel(),
+        ];
+    }
+
     _restoreKeySteps() {
         for (const restores of this._originalKeySteps.values())
-            restores.forEach(restore => restore());
+            restores.forEach(restore => restore(true));
         this._originalKeySteps.clear();
     }
 

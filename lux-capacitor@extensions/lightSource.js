@@ -4,6 +4,7 @@ import GLib from 'gi://GLib';
 
 const DEG = Math.PI / 180;
 const ZONE1970_PATH = '/usr/share/zoneinfo/zone1970.tab';
+const ZONE_TAB_PATH = '/usr/share/zoneinfo/zone.tab';
 const COLOR_SCHEMA = 'org.gnome.settings-daemon.plugins.color';
 
 /** Resolve the effective light source given the user setting and hardware presence. */
@@ -72,7 +73,7 @@ function parseIso6709Part(part) {
     return sign * (deg + min / 60 + sec / 3600);
 }
 
-/** Parse coordinates for an IANA timezone name from zone1970.tab contents. */
+/** Parse coordinates for an IANA timezone name from zone1970.tab or zone.tab. */
 export function parseZone1970Coordinates(tabText, timezone) {
     if (!tabText || !timezone)
         return null;
@@ -133,7 +134,9 @@ function readGnomeCoordinates() {
 }
 
 /** Resolve user coordinates: manual setting -> GNOME Night Light -> system timezone -> (0, 0). */
-export function detectLocation({settings = null, zoneTabPath = ZONE1970_PATH, timezone = null} = {}) {
+export function detectLocation({
+    settings = null, zoneTabPath = ZONE1970_PATH, fallbackZoneTabPath = ZONE_TAB_PATH, timezone = null,
+} = {}) {
     if (settings?.get_boolean?.('use-manual-location')) {
         const latitude = settings.get_double('manual-latitude');
         const longitude = settings.get_double('manual-longitude');
@@ -146,15 +149,17 @@ export function detectLocation({settings = null, zoneTabPath = ZONE1970_PATH, ti
         return gnome;
     const tz = timezone ?? readSystemTimezone();
     if (tz) {
-        try {
-            const [ok, bytes] = GLib.file_get_contents(zoneTabPath);
-            if (ok) {
-                const coords = parseZone1970Coordinates(new TextDecoder().decode(bytes), tz);
-                if (coords)
-                    return {...coords, source: 'timezone', timezone: tz};
+        for (const path of [zoneTabPath, fallbackZoneTabPath]) {
+            try {
+                const [ok, bytes] = GLib.file_get_contents(path);
+                if (ok) {
+                    const coords = parseZone1970Coordinates(new TextDecoder().decode(bytes), tz);
+                    if (coords)
+                        return {...coords, source: 'timezone', timezone: tz};
+                }
+            } catch {
+                // The zone table may be missing.
             }
-        } catch {
-            // zone1970.tab missing.
         }
     }
     return {latitude: 0, longitude: 0, source: 'fallback'};
@@ -178,8 +183,51 @@ export function estimateCameraLux({meanLuma, exposureUs = null, gain = 1}) {
     return Math.round(Math.pow(norm, 2.2) * 800 * 10) / 10;
 }
 
-const DEFAULT_CAPTURE_COMMAND = [
-    'gst-launch-1.0', '-q', 'v4l2src', 'num-buffers=10', '!',
+const DEFAULT_CAMERA = '/dev/video0';
+
+/**
+ * List webcams as [device path, name]. Prefers the /dev/v4l links, because
+ * /dev/videoN can belong to another camera after a restart.
+ */
+export function listCameras({sysfsDir = '/sys/class/video4linux', linkDir = '/dev/v4l'} = {}) {
+    const names = path => {
+        try {
+            const dir = GLib.Dir.open(path, 0);
+            const found = [];
+            for (let name = dir.read_name(); name !== null; name = dir.read_name())
+                found.push(name);
+            dir.close();
+            return found.sort();
+        } catch {
+            return [];
+        }
+    };
+    const read = path => {
+        try {
+            return new TextDecoder().decode(GLib.file_get_contents(path)[1]).trim();
+        } catch {
+            return null;
+        }
+    };
+    const links = new Map();
+    // Later links win: by-id names the camera itself, by-path only its port.
+    for (const dir of [`${linkDir}/by-path`, `${linkDir}/by-id`]) {
+        for (const name of names(dir)) {
+            try {
+                links.set(GLib.path_get_basename(GLib.file_read_link(`${dir}/${name}`)), `${dir}/${name}`);
+            } catch {
+                // Unplugged while listing.
+            }
+        }
+    }
+    // Index 0 is the picture; higher indexes carry metadata or extra formats.
+    return names(sysfsDir)
+        .filter(node => read(`${sysfsDir}/${node}/index`) === '0')
+        .map(node => [links.get(node) ?? `/dev/${node}`, read(`${sysfsDir}/${node}/name`) || node]);
+}
+
+const captureCommandFor = device => [
+    'gst-launch-1.0', '-q', 'v4l2src', ...device ? [`device=${device}`] : [], 'num-buffers=10', '!',
     'videoconvert', '!', 'videoscale', '!',
     'video/x-raw,format=GRAY8,width=64,height=48', '!', 'fdsink',
 ];
@@ -207,8 +255,8 @@ function parseV4l2Output(text) {
  * asynchronously only after the spawned process has exited and been reaped.
  */
 export function probeCameraLux(callback, {
-    devicePath = '/dev/video0',
-    captureCommand = DEFAULT_CAPTURE_COMMAND,
+    devicePath = DEFAULT_CAMERA,
+    captureCommand = captureCommandFor(devicePath),
     v4l2Command = undefined,
     captureTimeoutMs = CAPTURE_TIMEOUT_MS,
     v4l2TimeoutMs = V4L2_TIMEOUT_MS,
@@ -521,32 +569,7 @@ export function resolveGraphReading({
                 timestamp: liveReading.timestamp,
             };
         }
-        if (active === 'hybrid') {
         const loc = detectLocation({settings});
-        const elevation = sunElevation(now, loc.latitude, loc.longitude);
-        if (liveReading?.source === 'hybrid') {
-            return {
-                active,
-                mode: 'hybrid',
-                lux: liveReading.lux,
-                maxLux: 2000,
-                elevation,
-                timestamp: liveReading.timestamp,
-            };
-        }
-        const lux = liveReading?.source === 'sun'
-            ? liveReading.lux
-            : sunElevationToLux(elevation);
-        return {
-            active,
-            mode: 'hybrid-fallback',
-            lux,
-            maxLux: 1000,
-            elevation,
-            timestamp: liveReading?.timestamp ?? null,
-        };
-    }
-    const loc = detectLocation({settings});
         const elevation = sunElevation(now, loc.latitude, loc.longitude);
         const lux = liveReading?.source === 'sun'
             ? liveReading.lux

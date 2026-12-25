@@ -279,7 +279,7 @@ if (Gtk && Gtk.init_check()) {
             const rows = () => [...widgets(group)].filter(w => w instanceof Adw.ActionRow);
             const titles = () => rows().map(row => row.title).join();
             const statusLabel = [...widgets(group)].find(w => w instanceof Gtk.Label && w.has_css_class('dim-label') &&
-                /^Sun estimate: \d+ lux → \d+%$/.test(w.label));
+                /^Sun position \(-?\d+°\): \d+ lux → \d+%$/.test(w.label));
             assert(statusLabel, 'missing sun estimate in auto mode');
             settings.set_string('light-source', 'sensor');
             assert(statusLabel.label === 'No light sensor found', 'missing status while waiting for a sensor');

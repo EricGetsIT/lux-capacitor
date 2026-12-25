@@ -941,6 +941,70 @@ test('Fn+Space from an Auto level advances exactly one preset in either detectio
     }
 });
 
+const RefWhiteBacklight = GObject.registerClass({GTypeName: 'MetaBacklightRefWhite'},
+    class RefWhiteBacklight extends GObject.Object {});
+
+function backlightFixture(backlight) {
+    const {e} = gnomeScreenFixture();
+    const writes = [];
+    const monitor = {is_active: () => true, get_backlight: () => backlight};
+    const scale = {
+        value: 0.5, stepUp() {}, stepDown() {},
+        monitor: {get_monitors: () => [monitor]},
+        setBacklight(level) { writes.push([level, e._manager._inhibitUpdates]); },
+    };
+    const original = scale.setBacklight;
+    e._manager.scales = [scale];
+    e._enforceKeyStep();
+    assert(e._createScreenBackend().instant === backlight instanceof RefWhiteBacklight, 'wrong fade mode');
+    return {e, scale, writes, original};
+}
+
+function waitMs(ms) {
+    let done = false;
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+        done = true;
+        return GLib.SOURCE_REMOVE;
+    });
+    while (!done)
+        GLib.MainContext.default().iteration(true);
+}
+
+test('An HDR slider drag becomes one backlight write that the manager does not react to', () => {
+    const {e, scale, writes} = backlightFixture(new RefWhiteBacklight());
+    for (let level = 1; level <= 50; level++)
+        scale.setBacklight(level / 100);
+    assert(!writes.length, 'a level was written during the drag');
+    waitMs(300);
+    assert(JSON.stringify(writes) === '[[0.5,true]]', `unexpected writes: ${JSON.stringify(writes)}`);
+    assert(e._manager._inhibitUpdates === false, 'manager updates stayed blocked');
+    e._restoreKeySteps();
+});
+
+test('A hardware backlight is still written immediately', () => {
+    const {e, scale, writes} = backlightFixture(new GObject.Object());
+    scale.setBacklight(0.3);
+    scale.setBacklight(0.4);
+    assert(JSON.stringify(writes) === '[[0.3,false],[0.4,false]]', 'hardware writes were delayed');
+    e._restoreKeySteps();
+});
+
+test('A pending HDR level is written on disable and dropped when the monitor is replaced', () => {
+    const disabled = backlightFixture(new RefWhiteBacklight());
+    disabled.scale.setBacklight(0.7);
+    disabled.e._restoreKeySteps();
+    assert(disabled.writes.length === 1 && disabled.writes[0][0] === 0.7, 'disable lost the last level');
+    assert(disabled.scale.setBacklight === disabled.original, 'disable left the patch installed');
+
+    const replaced = backlightFixture(new RefWhiteBacklight());
+    replaced.scale.setBacklight(0.7);
+    replaced.e._manager.scales = [];
+    replaced.e._enforceKeyStep();
+    waitMs(300);
+    assert(!replaced.writes.length, 'a removed monitor was written');
+    replaced.e._restoreKeySteps();
+});
+
 test('Battery dimming keeps learned preferences undimmed and exact', () => {
     const {screen, targets, sense, drag} = screenFixture();
     Object.assign(screen, {_dimOnBattery: true, _onBattery: true});

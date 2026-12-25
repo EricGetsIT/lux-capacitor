@@ -113,6 +113,15 @@ earlier = Gio.Settings.new_full(schema_source.lookup('org.gnome.shell.extensions
         return subprocess.check_output(['bash', '-ec', script, 'bash', str(source / 'scripts/packages.sh')],
                                        env=dict(env, ID=distro_id, ID_LIKE=''), text=True).splitlines()
 
+    for distro_id, webcam_packages in {
+        'debian': 'v4l-utils gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good',
+        'fedora': 'v4l-utils gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good',
+        'arch': 'v4l-utils gstreamer gst-plugins-base gst-plugins-good',
+        'opensuse-tumbleweed': 'v4l-utils gstreamer gstreamer-utils gstreamer-plugins-base gstreamer-plugins-good',
+    }.items():
+        common = package_groups(distro_id)[0]
+        assert set(webcam_packages.split()) <= set(common.split()), distro_id
+
     release = root / 'os-release'
     release.write_text('ID=bazzite\nID_LIKE="fedora"\n')
     common, gnome_packages, service_packages = package_groups('fedora')
@@ -148,7 +157,7 @@ earlier = Gio.Settings.new_full(schema_source.lookup('org.gnome.shell.extensions
     assert [line for line in lines if line.startswith('rpm ')] == [f'rpm -q {package}' for package in required]
     assert [line for line in lines if line.startswith('sudo ')] == [f'sudo bash {source}/scripts/install-resume-hook.sh --atomic']
     assert (atomic / 'data/lux-capacitor/schemas/gschemas.compiled').is_file()
-    assert (atomic / 'config/systemd/user/lux-capacitor.service').is_file()
+    assert 'printf "%%s"' in (atomic / 'config/systemd/user/lux-capacitor.service').read_text()
     assert (atomic / 'config/autostart/lux-capacitor-autostart.desktop').is_file()
     assert 'systemctl --user enable lux-capacitor.service' in lines
     print('PASS: atomic Bazzite with all RPMs installed runs service setup and passes --atomic through sudo')

@@ -90,6 +90,10 @@
       <default>5</default>
       <summary>Minutes between webcam light samples in camera mode</summary>
     </key>
+    <key name="camera-device" type="s">
+      <default>''</default>
+      <summary>Webcam used for light samples; empty uses /dev/video0</summary>
+    </key>
     <key name="use-manual-location" type="b">
       <default>false</default>
       <summary>Use manual latitude and longitude for sun-based brightness</summary>
